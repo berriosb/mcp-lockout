@@ -1,0 +1,44 @@
+# Example mcp-lockout.yaml — Industrial Lockout/Tagout (LOTO) policy for all your MCPs
+version: 1
+mode: lockout          # readonly | lockout | permissive
+workspaceRoot: "."
+planTtlSeconds: 600
+maxOutputBytes: 262144
+exposeHealthTool: true
+
+audit:
+  path: ".mcp-lockout/audit.jsonl"
+  failClosed: true
+  hmacKeyEnv: "MCP_LOCKOUT_HMAC_KEY"
+
+servers:
+  filesystem:
+    mode: lockout
+    allowTools: ["read_*", "list_*", "search_*", "write_file", "edit_file"]
+    denyTools: ["delete_*"]
+    simulators:
+      fsDiff: true
+      schemaDryRun: true
+      sqlPreview: false
+
+  postgres:
+    mode: lockout
+    readOnlyTools: ["list_tables", "describe_table", "explain_query"]
+    mutatingTools: ["run_sql", "execute_query"]
+    simulators:
+      sqlPreview: true
+      schemaDryRun: true
+      fsDiff: false
+
+  powerbi:
+    mode: lockout
+    # Automatically detects `dry_run` in tool schemas and forces dry_run=true on preflight
+    simulators:
+      schemaDryRun: true
+      fsDiff: false
+      sqlPreview: false
+    blastRadius:
+      maxArrayItems: 25
+
+  production-readonly-db:
+    mode: readonly

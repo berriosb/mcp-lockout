@@ -1,0 +1,432 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import YAML from "yaml";
+
+export type AgentFormat = "mcpServers-json" | "opencode-json" | "codex-toml";
+
+export interface AgentTarget {
+  id: string;
+  label: string;
+  configPath: string;
+  format: AgentFormat;
+  exists: boolean;
+}
+
+export interface DiscoveredServer {
+  agentId: string;
+  serverName: string;
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+  alreadyWrapped: boolean;
+}
+
+export interface SyncChange {
+  agentId: string;
+  configPath: string;
+  serverName: string;
+  action: "wrap" | "unwrap" | "skip-already-wrapped" | "skip-remote" | "manual-toml";
+  before?: string;
+  after?: string;
+}
+
+export function getDefaultAgentTargets(options?: { homeDir?: string; cwd?: string }): AgentTarget[] {
+  const home = options?.homeDir ?? os.homedir();
+  const cwd = options?.cwd ?? process.cwd();
+
+  const candidates: Array<Omit<AgentTarget, "exists">> = [
+    {
+      id: "claude-code-project",
+      label: "Claude Code (project .mcp.json)",
+      configPath: path.join(cwd, ".mcp.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "claude-code-user",
+      label: "Claude Code (~/.claude.json)",
+      configPath: path.join(home, ".claude.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "cursor-project",
+      label: "Cursor (project .cursor/mcp.json)",
+      configPath: path.join(cwd, ".cursor", "mcp.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "cursor-user",
+      label: "Cursor (~/.cursor/mcp.json)",
+      configPath: path.join(home, ".cursor", "mcp.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "opencode-project",
+      label: "OpenCode (project opencode.json)",
+      configPath: path.join(cwd, "opencode.json"),
+      format: "opencode-json",
+    },
+    {
+      id: "opencode-user",
+      label: "OpenCode (~/.config/opencode/opencode.json)",
+      configPath: path.join(home, ".config", "opencode", "opencode.json"),
+      format: "opencode-json",
+    },
+    {
+      id: "antigravity",
+      label: "Antigravity (~/.gemini/antigravity/mcp_config.json)",
+      configPath: path.join(home, ".gemini", "antigravity", "mcp_config.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "codex",
+      label: "Codex CLI (~/.codex/config.toml)",
+      configPath: path.join(home, ".codex", "config.toml"),
+      format: "codex-toml",
+    },
+  ];
+
+  return candidates.map((c) => ({ ...c, exists: fs.existsSync(c.configPath) }));
+}
+
+function isWrappedCommand(command: string, args: string[]): boolean {
+  if (command === "mcp-lockout" || command.endsWith("/mcp-lockout")) return true;
+  if (command === "npx" && args.some((a) => a === "mcp-lockout" || a.startsWith("mcp-lockout@"))) {
+    return true;
+  }
+  return false;
+}
+
+function unwrapCommandArgs(command: string, args: string[]): { command: string; args: string[] } | null {
+  if (!isWrappedCommand(command, args)) return null;
+  const sepIdx = args.indexOf("--");
+  if (sepIdx === -1 || sepIdx + 1 >= args.length) return null;
+  const origCmd = args[sepIdx + 1]!;
+  const origArgs = args.slice(sepIdx + 2);
+  return { command: origCmd, args: origArgs };
+}
+
+export function discoverServers(targets: readonly AgentTarget[]): DiscoveredServer[] {
+  const discovered: DiscoveredServer[] = [];
+
+  for (const target of targets) {
+    if (!target.exists) continue;
+    if (target.format === "codex-toml") continue;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    if (target.format === "mcpServers-json") {
+      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (typeof cfg?.command !== "string") continue;
+        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        const env =
+          cfg.env && typeof cfg.env === "object"
+            ? (cfg.env as Record<string, string>)
+            : undefined;
+        discovered.push({
+          agentId: target.id,
+          serverName: name,
+          command: cfg.command,
+          args,
+          ...(env ? { env } : {}),
+          alreadyWrapped: isWrappedCommand(cfg.command, args),
+        });
+      }
+    } else if (target.format === "opencode-json") {
+      const servers = parsed.mcp as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
+          continue;
+        }
+        const [cmd, ...rest] = cfg.command.map(String);
+        if (!cmd) continue;
+        const env =
+          cfg.environment && typeof cfg.environment === "object"
+            ? (cfg.environment as Record<string, string>)
+            : undefined;
+        discovered.push({
+          agentId: target.id,
+          serverName: name,
+          command: cmd,
+          args: rest,
+          ...(env ? { env } : {}),
+          alreadyWrapped: isWrappedCommand(cmd, rest),
+        });
+      }
+    }
+  }
+
+  return discovered;
+}
+
+export function buildStarterYaml(discovered: readonly DiscoveredServer[]): string {
+  const servers: Record<string, unknown> = {};
+  for (const s of discovered) {
+    if (servers[s.serverName]) continue;
+    const unwrapped = s.alreadyWrapped ? unwrapCommandArgs(s.command, s.args) : null;
+    servers[s.serverName] = {
+      command: unwrapped ? unwrapped.command : s.command,
+      args: unwrapped ? unwrapped.args : s.args,
+      mode: "lockout",
+      simulators: {
+        schemaDryRun: true,
+        fsDiff: true,
+        sqlPreview: true,
+      },
+    };
+  }
+
+  if (Object.keys(servers).length === 0) {
+    servers.filesystem = {
+      mode: "lockout",
+      allowTools: ["read_*", "list_*", "write_file", "edit_file"],
+      simulators: { schemaDryRun: true, fsDiff: true, sqlPreview: true },
+    };
+    servers.postgres = {
+      mode: "lockout",
+      readOnlyTools: ["list_tables", "describe_table"],
+      simulators: { schemaDryRun: true, fsDiff: false, sqlPreview: true },
+    };
+  }
+
+  const doc = {
+    version: 1,
+    mode: "lockout",
+    workspaceRoot: ".",
+    planTtlSeconds: 600,
+    exposeHealthTool: true,
+    audit: {
+      path: ".mcp-lockout/audit.jsonl",
+      failClosed: true,
+      hmacKeyEnv: "MCP_LOCKOUT_HMAC_KEY",
+    },
+    servers,
+  };
+
+  return `# mcp-lockout policy — Industrial Lockout/Tagout (LOTO) for AI agents\n${YAML.stringify(doc)}`;
+}
+
+export function syncAgentConfigs(options: {
+  targets: readonly AgentTarget[];
+  lockoutConfigPath: string;
+  lockoutBin?: string;
+  apply: boolean;
+}): SyncChange[] {
+  const changes: SyncChange[] = [];
+  const absConfig = path.resolve(options.lockoutConfigPath);
+  const bin = options.lockoutBin ?? "npx";
+  const binPrefix = bin === "npx" ? ["-y", "mcp-lockout"] : [];
+
+  for (const target of options.targets) {
+    if (!target.exists) continue;
+
+    if (target.format === "codex-toml") {
+      changes.push({
+        agentId: target.id,
+        configPath: target.configPath,
+        serverName: "*",
+        action: "manual-toml",
+        after: `Wrap Codex MCP entries with: command = "${bin}", args = [${[...binPrefix, "wrap", "--config", absConfig, "--server", "<name>", "--", "<orig-cmd>"].map((x) => `"${x}"`).join(", ")}]`,
+      });
+      continue;
+    }
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    let modified = false;
+
+    if (target.format === "mcpServers-json") {
+      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (typeof cfg?.command !== "string") {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "skip-remote",
+          });
+          continue;
+        }
+        const origArgs = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        if (isWrappedCommand(cfg.command, origArgs)) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "skip-already-wrapped",
+          });
+          continue;
+        }
+        const nextArgs = [
+          ...binPrefix,
+          "wrap",
+          "--config",
+          absConfig,
+          "--server",
+          name,
+          "--",
+          cfg.command,
+          ...origArgs,
+        ];
+        changes.push({
+          agentId: target.id,
+          configPath: target.configPath,
+          serverName: name,
+          action: "wrap",
+          before: `${cfg.command} ${origArgs.join(" ")}`.trim(),
+          after: `${bin} ${nextArgs.join(" ")}`.trim(),
+        });
+        cfg.command = bin;
+        cfg.args = nextArgs;
+        modified = true;
+      }
+    } else if (target.format === "opencode-json") {
+      const servers = parsed.mcp as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "skip-remote",
+          });
+          continue;
+        }
+        const origList = cfg.command.map(String);
+        const [origCmd, ...origArgs] = origList;
+        if (!origCmd) continue;
+        if (isWrappedCommand(origCmd, origArgs)) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "skip-already-wrapped",
+          });
+          continue;
+        }
+        const nextCmd = [
+          bin,
+          ...binPrefix,
+          "wrap",
+          "--config",
+          absConfig,
+          "--server",
+          name,
+          "--",
+          origCmd,
+          ...origArgs,
+        ];
+        changes.push({
+          agentId: target.id,
+          configPath: target.configPath,
+          serverName: name,
+          action: "wrap",
+          before: origList.join(" "),
+          after: nextCmd.join(" "),
+        });
+        cfg.command = nextCmd;
+        modified = true;
+      }
+    }
+
+    if (modified && options.apply) {
+      const backupPath = `${target.configPath}.lockout.bak`;
+      if (!fs.existsSync(backupPath)) {
+        fs.copyFileSync(target.configPath, backupPath);
+      }
+      fs.writeFileSync(target.configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    }
+  }
+
+  return changes;
+}
+
+export function unwrapAgentConfigs(options: {
+  targets: readonly AgentTarget[];
+  apply: boolean;
+}): SyncChange[] {
+  const changes: SyncChange[] = [];
+
+  for (const target of options.targets) {
+    if (!target.exists || target.format === "codex-toml") continue;
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+
+    let modified = false;
+
+    if (target.format === "mcpServers-json") {
+      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (typeof cfg?.command !== "string") continue;
+        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+        const restored = unwrapCommandArgs(cfg.command, args);
+        if (!restored) continue;
+        changes.push({
+          agentId: target.id,
+          configPath: target.configPath,
+          serverName: name,
+          action: "unwrap",
+          before: `${cfg.command} ${args.join(" ")}`.trim(),
+          after: `${restored.command} ${restored.args.join(" ")}`.trim(),
+        });
+        cfg.command = restored.command;
+        cfg.args = restored.args;
+        modified = true;
+      }
+    } else if (target.format === "opencode-json") {
+      const servers = parsed.mcp as Record<string, Record<string, unknown>> | undefined;
+      if (!servers || typeof servers !== "object") continue;
+
+      for (const [name, cfg] of Object.entries(servers)) {
+        if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
+          continue;
+        }
+        const [cmd, ...args] = cfg.command.map(String);
+        if (!cmd) continue;
+        const restored = unwrapCommandArgs(cmd, args);
+        if (!restored) continue;
+        const nextCmd = [restored.command, ...restored.args];
+        changes.push({
+          agentId: target.id,
+          configPath: target.configPath,
+          serverName: name,
+          action: "unwrap",
+          before: cfg.command.map(String).join(" "),
+          after: nextCmd.join(" "),
+        });
+        cfg.command = nextCmd;
+        modified = true;
+      }
+    }
+
+    if (modified && options.apply) {
+      fs.writeFileSync(target.configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    }
+  }
+
+  return changes;
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+coverage/
+.mcp-lockout/
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store

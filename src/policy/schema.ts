@@ -1,0 +1,122 @@
+import fs from "node:fs";
+import path from "node:path";
+import YAML from "yaml";
+import { z } from "zod";
+
+export const LockoutModeSchema = z.enum(["readonly", "lockout", "permissive"]);
+export type LockoutMode = z.infer<typeof LockoutModeSchema>;
+
+export const SimulatorsConfigSchema = z
+  .object({
+    schemaDryRun: z.boolean().default(true),
+    fsDiff: z.boolean().default(true),
+    sqlPreview: z.boolean().default(true),
+  })
+  .default({});
+
+export const BlastRadiusSchema = z
+  .object({
+    maxArrayItems: z.number().int().positive().optional(),
+  })
+  .default({});
+
+export const ServerPolicySchema = z.object({
+  command: z.string().min(1).optional(),
+  args: z.array(z.string()).default([]),
+  env: z.record(z.string(), z.string()).default({}),
+  mode: LockoutModeSchema.optional(),
+  allowTools: z.array(z.string()).default([]),
+  denyTools: z.array(z.string()).default([]),
+  readOnlyTools: z.array(z.string()).default([]),
+  mutatingTools: z.array(z.string()).default([]),
+  blockedTools: z.array(z.string()).default([]),
+  pathArgs: z.array(z.string()).default(["path", "file", "file_path", "filePath", "target", "destination", "directory", "dir", "output_dir"]),
+  blockSecretArgs: z.boolean().default(true),
+  simulators: SimulatorsConfigSchema,
+  blastRadius: BlastRadiusSchema,
+});
+export type ServerPolicy = z.infer<typeof ServerPolicySchema>;
+
+export const AuditConfigSchema = z
+  .object({
+    path: z.string().default(".mcp-lockout/audit.jsonl"),
+    failClosed: z.boolean().default(true),
+    hmacKeyEnv: z.string().default("MCP_LOCKOUT_HMAC_KEY"),
+  })
+  .default({});
+
+export const LockoutConfigSchema = z.object({
+  version: z.literal(1).default(1),
+  mode: LockoutModeSchema.default("lockout"),
+  workspaceRoot: z.string().optional(),
+  stateDir: z.string().default(".mcp-lockout"),
+  planTtlSeconds: z.number().int().min(10).max(86400).default(600),
+  maxOutputBytes: z.number().int().min(1024).max(10_000_000).default(262_144),
+  redactKeys: z.array(z.string()).default([]),
+  exposeHealthTool: z.boolean().default(true),
+  audit: AuditConfigSchema,
+  servers: z.record(z.string(), ServerPolicySchema).default({}),
+});
+export type LockoutConfig = z.infer<typeof LockoutConfigSchema>;
+
+export interface ResolvedRuntimePolicy {
+  config: LockoutConfig;
+  serverName: string;
+  server: ServerPolicy;
+  effectiveMode: LockoutMode;
+  deploymentReadonly: boolean;
+  workspaceRoot: string;
+  stateDir: string;
+  auditPath: string;
+}
+
+export function defaultConfig(): LockoutConfig {
+  return LockoutConfigSchema.parse({});
+}
+
+export function loadConfigFile(configPath?: string): LockoutConfig {
+  if (!configPath) {
+    const autoPath = path.resolve(process.cwd(), "mcp-lockout.yaml");
+    if (!fs.existsSync(autoPath)) {
+      return defaultConfig();
+    }
+    configPath = autoPath;
+  }
+  const raw = fs.readFileSync(configPath, "utf8");
+  const parsed = YAML.parse(raw);
+  return LockoutConfigSchema.parse(parsed ?? {});
+}
+
+export function resolveRuntimePolicy(
+  config: LockoutConfig,
+  serverName: string,
+  options?: { readonlyFlag?: boolean; cwd?: string },
+): ResolvedRuntimePolicy {
+  const cwd = options?.cwd ?? process.cwd();
+  const envReadonly = ["1", "true", "yes"].includes(
+    (process.env.MCP_LOCKOUT_READONLY ?? "").trim().toLowerCase(),
+  );
+  const deploymentReadonly = Boolean(options?.readonlyFlag || envReadonly);
+
+  const server = ServerPolicySchema.parse(config.servers[serverName] ?? {});
+  const effectiveMode: LockoutMode = deploymentReadonly
+    ? "readonly"
+    : (server.mode ?? config.mode);
+
+  const workspaceRoot = path.resolve(cwd, config.workspaceRoot ?? ".");
+  const stateDir = path.resolve(cwd, config.stateDir);
+  const auditPath = path.isAbsolute(config.audit.path)
+    ? config.audit.path
+    : path.resolve(cwd, config.audit.path);
+
+  return {
+    config,
+    serverName,
+    server,
+    effectiveMode,
+    deploymentReadonly,
+    workspaceRoot,
+    stateDir,
+    auditPath,
+  };
+}
