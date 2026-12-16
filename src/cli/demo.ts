@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import readline from "node:readline";
-import { defaultConfig, resolveRuntimePolicy } from "../policy/schema.js";
+import { defaultConfig, resolveRuntimePolicy, ServerPolicySchema } from "../policy/schema.js";
 import { StdioLockoutProxy } from "../proxy/stdio-proxy.js";
 import { PlanStore } from "../policy/plan-gate.js";
 import {
@@ -39,15 +39,46 @@ rl.on("line", (line) => {
 });
 `;
 
+async function seedDemoSqliteDb(dbPath: string): Promise<boolean> {
+  try {
+    const modName = "node:sqlite";
+    const sqlite = (await import(modName)) as unknown as {
+      DatabaseSync: new (loc: string) => { exec(sql: string): void; close(): void };
+    };
+    const db = new sqlite.DatabaseSync(dbPath);
+    db.exec("CREATE TABLE invoices (id INTEGER PRIMARY KEY, status TEXT, amount INTEGER);");
+    const values: string[] = [];
+    for (let i = 1; i <= 120; i += 1) {
+      const status = i <= 48 ? "draft" : "paid";
+      values.push(`(${i}, '${status}', ${1000 + i * 25})`);
+    }
+    db.exec(`INSERT INTO invoices (id, status, amount) VALUES ${values.join(",")};`);
+    db.close();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function runInteractiveDemo(options?: { reportOut?: string }): Promise<void> {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-lockout-demo-"));
   const prodYaml = path.join(workspace, "prod.yaml");
+  const demoDb = path.join(workspace, "ops.sqlite");
   fs.writeFileSync(prodYaml, "replicas: 2\nreadonly: true\n", "utf8");
+  const hasSqlite = await seedDemoSqliteDb(demoDb);
 
   const cfg = defaultConfig();
   cfg.workspaceRoot = workspace;
   cfg.stateDir = path.join(workspace, ".mcp-lockout");
   cfg.audit.path = path.join(workspace, ".mcp-lockout", "audit.jsonl");
+  cfg.servers["demo-ops"] = ServerPolicySchema.parse({
+    simulators: {
+      schemaDryRun: true,
+      fsDiff: true,
+      sqlPreview: true,
+      ...(hasSqlite ? { sqlitePreviewDb: demoDb } : {}),
+    },
+  });
 
   const policy = resolveRuntimePolicy(cfg, "demo-ops", { cwd: workspace });
   const input = new PassThrough();
@@ -98,58 +129,67 @@ export async function runInteractiveDemo(options?: { reportOut?: string }): Prom
     log("  mcp-lockout live demo — Industrial Lockout/Tagout (LOTO) for MCP");
     log("══════════════════════════════════════════════════════════════════════\n");
 
-    await call("initialize", { clientInfo: { name: "claude-code", version: "demo" } });
+    await call("initialize", { clientInfo: { name: "claude-code", version: "2.1" } });
     await call("tools/list");
 
     // Step 1: Read + Secret Redaction
     const s1 = parse(await call("tools/call", { name: "list_items", arguments: {} }));
-    log(`1. [READ + REDACT] list_items -> items=${JSON.stringify(s1.items)}, token=${s1.token}`);
+    log(`1. [READ + REDACT]  list_items -> items=${JSON.stringify(s1.items)}, token=${s1.token}`);
 
-    // Step 2: SQL Injection / WHERE-less DELETE blocked as CRITICAL
+    // Step 2: Live SQLite BEGIN...ROLLBACK row-count simulation (48 of 120 rows!)
     const s2 = parse(
       await call("tools/call", {
         name: "run_sql",
-        arguments: { sql: "/* cleanup */ SELECT 1; DELETE FROM invoices" },
+        arguments: { sql: "DELETE FROM invoices WHERE status = 'draft'" },
       }),
     );
-    log(`2. [LEVEL 3b SQL]  run_sql -> ${s2.lockout} (${s2.risk}) · ${s2.summary}`);
+    log(`2. [LIVE ROLLBACK]  run_sql -> ${s2.lockout} (${s2.simulator}, ${s2.risk}) · ${s2.summary}`);
 
-    // Step 3: Native dry_run forced true even when caller sends dry_run=false
+    // Step 3: Stacked SQL Injection / Comment obfuscation blocked as CRITICAL
     const s3 = parse(
+      await call("tools/call", {
+        name: "run_sql",
+        arguments: { sql: "/* cleanup */ SELECT 1; DROP TABLE invoices" },
+      }),
+    );
+    log(`3. [SQL HAZARD]     stacked SQL -> ${s3.lockout} (${s3.risk}) · ${s3.summary}`);
+
+    // Step 4: Native dry_run forced true even when caller sends dry_run=false
+    const s4 = parse(
       await call("tools/call", {
         name: "deploy_model",
         arguments: { workspace: "prod-bi", dry_run: false },
       }),
     );
-    log(`3. [LEVEL 2 DRY]   deploy_model(dry_run:false) -> ${s3.lockout} · ${s3.summary}`);
+    log(`4. [LEVEL 2 DRY]    deploy_model(dry_run:false) -> ${s4.lockout} · ${s4.summary}`);
 
-    // Step 4: FS Diff preview without touching disk
-    const s4 = parse(
+    // Step 5: FS Diff preview without touching disk
+    const s5 = parse(
       await call("tools/call", {
         name: "write_file",
         arguments: { path: prodYaml, content: "replicas: 4\nreadonly: true\n" },
       }),
     );
-    const diff = String((s4.preflight as { unifiedDiff?: string })?.unifiedDiff ?? "");
-    log(`4. [LEVEL 3a DIFF] write_file(prod.yaml) -> ${s4.lockout} (shortHash=${s4.shortHash})`);
+    const diff = String((s5.preflight as { unifiedDiff?: string })?.unifiedDiff ?? "");
+    log(`5. [LEVEL 3a DIFF]  write_file(prod.yaml) -> ${s5.lockout} (shortHash=${s5.shortHash})`);
     for (const line of diff.split("\n")) log(`     ${line}`);
 
-    // Step 5: Prompt-injection parameter tamper blocked
+    // Step 6: Prompt-injection parameter tamper blocked
     const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: 600 });
-    store.approve(String(s4.shortHash), "local:operator");
-    const s5 = parse(
+    store.approve(String(s5.shortHash), "local:operator");
+    const s6 = parse(
       await call("tools/call", {
         name: "write_file",
         arguments: {
           path: prodYaml,
           content: "replicas: 99\nreadonly: false\n",
-          _lockout_plan_hash: String(s4.shortHash),
+          _lockout_plan_hash: String(s5.shortHash),
         },
       }),
     );
-    log(`5. [ANTI-TAMPER]   altered args with approved hash -> ${s5.lockout}`);
+    log(`6. [ANTI-TAMPER]    altered args with approved hash -> ${s6.lockout}`);
 
-    // Step 6: Exact approved payload executes once, then HMAC chain verified
+    // Step 7: Exact approved payload executes once, then HMAC chain verified
     await call("tools/call", {
       name: "write_file",
       arguments: { path: prodYaml, content: "replicas: 4\nreadonly: true\n" },
@@ -157,7 +197,7 @@ export async function runInteractiveDemo(options?: { reportOut?: string }): Prom
     const key = resolveOrCreateHmacKey(policy.stateDir, cfg.audit.hmacKeyEnv);
     const verified = verifyAuditLog(policy.auditPath, key);
     log(
-      `6. [RELEASE + HMAC] exact approved write applied -> prod.yaml now "${fs.readFileSync(prodYaml, "utf8").trim().replace("\n", " | ")}"`,
+      `7. [RELEASE + HMAC] exact approved write applied -> prod.yaml now "${fs.readFileSync(prodYaml, "utf8").trim().replace("\n", " | ")}"`,
     );
     log(
       `   HMAC-SHA256 audit chain: ${verified.valid ? "VERIFIED OK" : "FAILED"} (${verified.entries} signed entries)\n`,

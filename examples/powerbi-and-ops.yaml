@@ -1,0 +1,73 @@
+# Enterprise Multi-Server Policy: Power BI + Postgres + Filesystem + Remote GitHub
+# Demonstrates unifying local stdio MCPs (including powerbi-orchestrator-mcp)
+# and remote Streamable HTTP MCPs under one LOTO governance policy.
+version: 1
+mode: lockout
+workspaceRoot: "."
+planTtlSeconds: 600
+maxOutputBytes: 262144
+exposeHealthTool: true
+
+audit:
+  path: ".mcp-lockout/audit.jsonl"
+  failClosed: true
+  hmacKeyEnv: "MCP_LOCKOUT_HMAC_KEY"
+
+servers:
+  # Local stdio MCP: powerbi-orchestrator-mcp (https://github.com/berriosb/powerbi-orchestrator-mcp)
+  # Level 2 simulator auto-detects `dry_run` in deploy_to_workspace / run_refresh / apply_plan
+  # and forces dry_run=true until human release (via MCP Elicitation or `mcp-lockout watch`).
+  powerbi:
+    command: "powerbi-orchestrator-mcp"
+    args: ["--start"]
+    mode: lockout
+    elicitation: auto
+    pinSchemas: true
+    blockPoisonedDescriptions: true
+    simulators:
+      schemaDryRun: true
+      fsDiff: false
+      sqlPreview: false
+    blastRadius:
+      maxArrayItems: 25
+
+  # Local stdio MCP: SQL / SQLite or Postgres
+  # Level 3b/3c catches stacked SQL, writable CTEs, missing WHERE, and runs live SQLite ROLLBACK counts.
+  ops-db:
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-postgres", "postgresql://localhost/ops"]
+    mode: lockout
+    elicitation: auto
+    readOnlyTools: ["list_tables", "describe_table", "explain_query"]
+    mutatingTools: ["run_sql", "execute_query"]
+    simulators:
+      sqlPreview: true
+      sqlitePreviewDb: "./data/ops.sqlite"
+      schemaDryRun: true
+      fsDiff: false
+
+  # Local stdio MCP: Filesystem with Level 3a unified diff preview + strict workspaceRoot containment
+  filesystem:
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    mode: lockout
+    elicitation: auto
+    allowTools: ["read_*", "list_*", "search_*", "write_file", "edit_file"]
+    denyTools: ["delete_*", "remove_*"]
+    simulators:
+      fsDiff: true
+      schemaDryRun: true
+      sqlPreview: false
+
+  # Remote Streamable HTTP MCP (MCP 2025-11-25 & 2026-07-28):
+  # Wrap with: npx -y mcp-lockout wrap --config examples/powerbi-and-ops.yaml --server github-remote --url https://api.githubcopilot.com/mcp/ --auth-env GITHUB_MCP_TOKEN
+  github-remote:
+    url: "https://api.githubcopilot.com/mcp/"
+    authEnv: "GITHUB_MCP_TOKEN"
+    mode: lockout
+    elicitation: auto
+    denyTools: ["delete_repository", "force_push*"]
+    simulators:
+      schemaDryRun: true
+      fsDiff: false
+      sqlPreview: false

@@ -137,8 +137,9 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
   .kpi .val.ok { color: var(--ok); }
   section { margin-bottom: 28px; }
   h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1.5px solid var(--ink); }
-  .plan-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; background: var(--paper); border-bottom: 1px solid var(--rule); }
-  .cmd { background: var(--recessed); padding: 4px 8px; font-size: 12px; border: 1px solid var(--rule); }
+  .plan-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; padding: 10px 14px; background: var(--paper); border-bottom: 1px solid var(--rule); }
+  .plan-row > div { flex: 1 1 460px; min-width: 0; }
+  .cmd { background: var(--recessed); padding: 4px 8px; font-size: 12px; border: 1px solid var(--rule); flex-shrink: 0; white-space: nowrap; }
   .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
   .fbtn { background: transparent; border: 1px solid var(--rule); color: var(--ink-2); padding: 5px 11px; font-size: 12.5px; cursor: pointer; font-weight: 600; }

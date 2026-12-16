@@ -7,7 +7,7 @@ export type RiskLevel = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
 
 export interface PreflightSimulation {
   level: 1 | 2 | 3;
-  adapter: "plan-preview" | "schema-dryrun" | "fs-diff" | "sql-preview";
+  adapter: "plan-preview" | "schema-dryrun" | "fs-diff" | "sql-preview" | "sql-live-rollback";
   risk: RiskLevel;
   summary: string;
   details: Record<string, unknown>;

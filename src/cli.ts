@@ -30,10 +30,11 @@ const HELP = `mcp-lockout — Industrial Lockout/Tagout (LOTO) proxy & multi-age
 
 Usage:
   mcp-lockout wrap [--config <file>] [--server <name>] [--readonly] -- <cmd> [args...]
+  mcp-lockout wrap --url <https://...> [--auth-env <ENV_VAR>] [--config <file>] [--server <name>] [--readonly]
   mcp-lockout demo [--report <audit-report.html>]
   mcp-lockout watch [--config <file>]
   mcp-lockout init [--out mcp-lockout.yaml] [--apply]
-  mcp-lockout sync [--config mcp-lockout.yaml] [--bin <mcp-lockout|npx>] [--apply]
+  mcp-lockout sync [--config mcp-lockout.yaml] [--bin <mcp-lockout|npx>] [--include-remote] [--apply]
   mcp-lockout unwrap [--apply]
   mcp-lockout pending [--config <file>]
   mcp-lockout approve <plan-hash-prefix> [--config <file>]
@@ -83,16 +84,40 @@ async function main(): Promise<void> {
 
   if (cmd === "wrap") {
     const sep = argv.indexOf("--");
+    const ownArgs = sep === -1 ? argv.slice(1) : argv.slice(1, sep);
+    const upstreamUrl = parseFlagValue(ownArgs, "--url");
+    const authEnv = parseFlagValue(ownArgs, "--auth-env");
+    const configPath = parseFlagValue(ownArgs, "--config");
+    const readonlyFlag = hasFlag(ownArgs, "--readonly");
+
+    if (upstreamUrl) {
+      let defaultName = "remote-mcp";
+      try {
+        defaultName = new URL(upstreamUrl).hostname.replace(/[^a-zA-Z0-9_-]/g, "-");
+      } catch {
+        // fallback
+      }
+      const serverName = parseFlagValue(ownArgs, "--server") ?? defaultName;
+      const config = loadConfigFile(configPath);
+      const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag });
+      const proxy = new StdioLockoutProxy({
+        policy,
+        upstreamUrl,
+        upstreamAuthEnv: authEnv,
+      });
+      const exitCode = await proxy.start();
+      process.exit(exitCode);
+    }
+
     if (sep === -1 || sep + 1 >= argv.length) {
-      process.stderr.write("Error: `mcp-lockout wrap` requires `-- <upstream-command> [args...]`\n");
+      process.stderr.write(
+        "Error: `mcp-lockout wrap` requires either `--url <https://...>` or `-- <upstream-command> [args...]`\n",
+      );
       process.exit(2);
     }
-    const ownArgs = argv.slice(1, sep);
     const upstreamCmd = argv[sep + 1]!;
     const upstreamArgs = argv.slice(sep + 2);
-    const configPath = parseFlagValue(ownArgs, "--config");
     const serverName = parseFlagValue(ownArgs, "--server") ?? path.basename(upstreamCmd);
-    const readonlyFlag = hasFlag(ownArgs, "--readonly");
 
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag });
@@ -132,9 +157,16 @@ async function main(): Promise<void> {
     const subArgs = argv.slice(1);
     const configPath = parseFlagValue(subArgs, "--config") ?? "mcp-lockout.yaml";
     const bin = parseFlagValue(subArgs, "--bin") ?? "npx";
+    const includeRemote = hasFlag(subArgs, "--include-remote");
     const apply = hasFlag(subArgs, "--apply");
     const targets = getDefaultAgentTargets();
-    const changes = syncAgentConfigs({ targets, lockoutConfigPath: configPath, lockoutBin: bin, apply });
+    const changes = syncAgentConfigs({
+      targets,
+      lockoutConfigPath: configPath,
+      lockoutBin: bin,
+      includeRemote,
+      apply,
+    });
 
     if (changes.length === 0) {
       process.stdout.write("No local MCP agent configurations found to sync.\n");

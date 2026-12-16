@@ -1,7 +1,7 @@
 # mcp-lockout
 
-> **Industrial Lockout/Tagout (LOTO) for AI agents.**  
-> One declarative policy file across all your MCP clients (**Claude Code, OpenCode, Cursor, Antigravity, Codex**) with **3-level preflight simulation**, **2-phase human release (`plan_hash`)**, **anti-rug-pull schema pinning**, **workspace & secret boundaries**, and **HMAC-chained audit dossiers**.
+> **Industrial Lockout/Tagout (LOTO) for AI agents (`stdio` + Streamable HTTP).**  
+> One declarative policy file across **Claude Code, OpenCode, Cursor, Antigravity, and Codex** with **live SQLite `ROLLBACK` & unified-diff preflight**, **native MCP Elicitation (1-click in-client approval)**, **anti-rug-pull schema pinning**, and **HMAC-chained audit dossiers**.
 
 [![npm version](https://img.shields.io/npm/v/mcp-lockout)](https://www.npmjs.com/package/mcp-lockout)
 [![CI](https://github.com/berriosb/mcp-lockout/actions/workflows/ci.yml/badge.svg)](https://github.com/berriosb/mcp-lockout/actions/workflows/ci.yml)
@@ -16,13 +16,16 @@
 npx -y mcp-lockout demo --report lockout-audit.html
 ```
 
-This runs an isolated live attack-and-defense showcase through the real `stdio` proxy:
+This runs an isolated live attack-and-defense showcase through the real `mcp-lockout` proxy:
 1. **Read + Redaction:** `list_items` passes through while scrubbing leaked `sk-...` tokens.
-2. **SQL Bypass Caught (`CRITICAL`):** `/* cleanup */ SELECT 1; DELETE FROM invoices` is intercepted before reaching the database.
-3. **Level 2 Native Dry-Run:** `deploy_model({ dry_run: false })` is forced to `dry_run: true` automatically.
-4. **Level 3 Unified Diff:** `write_file(prod.yaml)` returns a real `+`/`-` diff while keeping disk untouched.
-5. **Anti-Prompt-Injection Tamper Block:** reusing an approved `plan_hash` with modified arguments triggers `BLOCKED_PLAN_HASH_MISMATCH`.
-6. **Single-Use Release + Cryptographic Audit:** exact approved payload executes once, `audit verify` confirms the HMAC-SHA256 chain, and a self-contained HTML dossier is written to `lockout-audit.html`.
+2. **Live SQLite `BEGIN ... ROLLBACK`:** `DELETE FROM invoices WHERE status = 'draft'` simulates inside a rolled-back transaction and reports **`48 of 120 rows (40%)` — `0` committed**.
+3. **Stacked SQL Bypass Caught (`CRITICAL`):** `/* cleanup */ SELECT 1; DROP TABLE invoices` is intercepted before reaching the database.
+4. **Level 2 Native Dry-Run:** `deploy_model({ dry_run: false })` is forced to `dry_run: true` automatically.
+5. **Level 3 Unified Diff:** `write_file(prod.yaml)` returns a real `+`/`-` diff while keeping disk untouched.
+6. **Anti-Prompt-Injection Tamper Block:** reusing an approved `plan_hash` with modified arguments triggers `BLOCKED_PLAN_HASH_MISMATCH`.
+7. **Single-Use Release + Cryptographic Dossier:** exact approved payload executes once, `audit verify` confirms the HMAC-SHA256 chain, and a self-contained offline HTML dossier is written to `lockout-audit.html`.
+
+![mcp-lockout Governance and HMAC Audit Dossier](docs/audit-dossier.png)
 
 ---
 
@@ -32,23 +35,28 @@ In industrial engineering, **Lockout/Tagout (LOTO)** keeps hazardous machinery p
 
 Today's MCP setups suffer from three real operational failures:
 1. **Fragmented configs across agents:** you lock down production in Claude Code, then open OpenCode, Cursor, or Codex and the same MCP server runs unrestricted.
-2. **Blind pop-ups cause approval fatigue:** generic wrappers ask *"Allow `run_sql`?"* without showing what will actually change.
-3. **Silent rug-pulls and zero tamper-evident attribution:** upstream MCP servers can mutate tool descriptions/schemas silently, and there is no verifiable record of *who*, *which client*, and *what exact payload* ran.
+2. **Blind pop-ups cause approval fatigue:** generic wrappers ask *"Allow `run_sql`?"* without showing how many rows will be deleted or what lines will change.
+3. **Silent rug-pulls and zero tamper-evident attribution:** upstream MCP servers can mutate tool schemas/descriptions silently, and there is no cryptographic record of *who*, *which client*, and *what exact payload* ran.
 
-**`mcp-lockout` wraps any `stdio` MCP server transparently** (zero upstream changes, only **2 runtime dependencies**: `zod` and `yaml`).
+**`mcp-lockout` wraps both local `stdio` and remote `Streamable HTTP` MCP servers transparently** (zero upstream changes, only **2 runtime dependencies**: `zod` and `yaml`).
 
 ---
 
-## 3-Level Preflight Simulation (Safe-by-Default)
+## 3-Level Preflight Simulation + Native MCP Elicitation
 
 When an agent calls a mutating tool under `mode: lockout`, **`mcp-lockout` does NOT execute the mutation**. It runs the highest available simulator and locks execution behind a single-use SHA-256 `plan_hash`:
 
 | Level | Simulator | What happens before execution |
 |---|---|---|
+| **Level 3c** | `sql-live-rollback` | On Node 22+ with `sqlitePreviewDb` (or `db_path`), executes single DML inside **`BEGIN IMMEDIATE; ...; ROLLBACK;`** and reports exact affected row count & table percentage with **0 committed changes**. |
+| **Level 3b** | `sql-preview` | Strips SQL comments (`--`, `/* */`), splits stacked statements, detects writable CTEs (`WITH ... DELETE/UPDATE/INSERT`) and `WHERE`-less mutations (`CRITICAL`), and returns safe `SELECT COUNT(*)` / `ROLLBACK` templates. |
 | **Level 3a** | `fs-diff` | Computes a **real unified diff (`+`/`-`)** against the file inside `workspaceRoot` without modifying disk. |
-| **Level 3b** | `sql-preview` | Strips SQL comments (`--`, `/* */`), splits stacked statements, detects writable CTEs (`WITH ... DELETE/UPDATE/INSERT`) and `WHERE`-less mutations (`CRITICAL`), and returns safe `SELECT COUNT(*)` / `BEGIN; ...; ROLLBACK;` templates. |
-| **Level 2** | `schema-dryrun` | Inspects upstream `tools/list` schemas. If a tool declares `dry_run`, `dryRun`, `validate_only`, `what_if`, or `simulate`, forces it to `true` automatically (even if the agent passed `false`), returning the real upstream dry-run output while keeping live execution locked. |
-| **Level 1** | `plan-preview` | Universal fallback for 100 % of MCP tools: locks the call, redacts secrets, hashes `{server, tool, args}`, and emits an operator release command. |
+| **Level 2** | `schema-dryrun` | Inspects upstream `tools/list` schemas. If a tool declares `dry_run`, `dryRun`, `validate_only`, `what_if`, or `simulate`, forces it to `true` automatically (even if the agent passed `false`), returning the upstream dry-run output while keeping live execution locked. |
+| **Level 1** | `plan-preview` | Universal fallback for 100 % of MCP tools: locks the call, redacts secrets, hashes `{server, tool, args}`, and requests human release. |
+
+### Two Seamless Human Release Flows
+1. **In-client 1-click approval (MCP Elicitation — `elicitation/create`):** When your client supports MCP Elicitation (**Claude Code, OpenCode, Antigravity, Codex, VS Code**), `mcp-lockout` prompts you directly inside the agent with the risk level, diff/row-count preview, and `plan_hash`. Approve once and execution proceeds seamlessly in a single turn.
+2. **Out-of-band terminal release (`watch` / `approve`):** On clients without Elicitation (or with `elicitation: never`), `mcp-lockout` fails closed with `PREFLIGHT_LOCKED` so the operator can inspect and press `[a]` in `mcp-lockout watch` or run `mcp-lockout approve <shortHash>`.
 
 ---
 
@@ -63,14 +71,14 @@ npx -y mcp-lockout init --apply
 # Preview how mcp-lockout will wrap every agent config (dry-run by default!)
 npx -y mcp-lockout sync
 
-# Apply wrapping (automatic *.lockout.bak backups created)
-npx -y mcp-lockout sync --apply
+# Apply wrapping (add --include-remote to also wrap Streamable HTTP servers; *.lockout.bak backups created)
+npx -y mcp-lockout sync --include-remote --apply
 
 # Restore original unwrapped configs anytime
 npx -y mcp-lockout unwrap --apply
 ```
 
-### 2. Or wrap a single MCP server directly
+### 2. Wrap a local `stdio` OR remote `Streamable HTTP` MCP server directly
 
 ```json
 {
@@ -82,6 +90,15 @@ npx -y mcp-lockout unwrap --apply
         "--server", "postgres",
         "--",
         "npx", "-y", "@modelcontextprotocol/server-postgres", "postgresql://..."
+      ]
+    },
+    "github-remote": {
+      "command": "npx",
+      "args": [
+        "-y", "mcp-lockout", "wrap",
+        "--server", "github-remote",
+        "--url", "https://api.githubcopilot.com/mcp/",
+        "--auth-env", "GITHUB_MCP_TOKEN"
       ]
     }
   }
@@ -107,23 +124,15 @@ mcp-lockout status                         # Print active security posture & det
 
 ---
 
-## Security Controls Built In
+## Enterprise Examples & Security Docs
 
-- **Anti-rug-pull schema pinning & poisoning defense:** pins `{name, description, inputSchema, annotations}` in `tools.lock.json` and quarantines drifted or prompt-injected tool definitions (`BLOCKED_RUG_PULL`).
-- **Deployment-level `--readonly` (`MCP_LOCKOUT_READONLY=1`):** hides mutating tools from `tools/list` and blocks direct calls fail-closed.
-- **Workspace path containment:** resolves symlinks via existing ancestors, decodes `file://` URIs, blocks `..`, `.env*`, and OS/credential paths (`/etc`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`).
-- **No secrets in tool arguments:** rejects secret-named keys (`*secret*`, `*password*`, `*api_key*`, `*token*`) and scrubs leaked tokens in responses and audit logs.
-- **Concurrency-safe fail-closed HMAC-SHA256 audit chain:** advisory `O_CREAT|O_EXCL` file locks + atomic writes allow Claude Code, OpenCode, and Cursor to share one verifiable audit chain without corruption; unwritable audit logs abort mutations (`LOCKOUT_AUDIT_FAILURE`).
-- **Self-reporting posture (`lockout_health`):** read-only MCP tool exposing live mode, pinned/quarantined tools, and HMAC chain status.
-
-See [`SECURITY.md`](./SECURITY.md) for the formal threat model, [`ARCHITECTURE.md`](./ARCHITECTURE.md) for system flow, and [`examples/mcp-lockout.yaml`](./examples/mcp-lockout.yaml) for a full multi-server policy.
+- **Multi-server enterprise policy (Power BI + SQL + Filesystem + Remote GitHub):** [`examples/powerbi-and-ops.yaml`](./examples/powerbi-and-ops.yaml) — shows [`powerbi-orchestrator-mcp`](https://github.com/berriosb/powerbi-orchestrator-mcp) (Level 2 native `dry_run`), SQLite/Postgres (Level 3b/3c), Filesystem (Level 3a), and remote Streamable HTTP GitHub MCP governed together.
+- **Starter policy:** [`examples/mcp-lockout.yaml`](./examples/mcp-lockout.yaml)
+- **Sample generated HTML dossier:** [`docs/demo-audit.html`](./docs/demo-audit.html)
+- **Formal threat model:** [`SECURITY.md`](./SECURITY.md)
+- **System architecture & Mermaid flow:** [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 
 ---
-
-## Honest Scope & Roadmap
-
-- **v0.2 (current):** `stdio` JSON-RPC 2.0 proxy, 3-level preflight simulation, hardened SQL parser, anti-rug-pull schema pinning, `watch` console, 1-command `demo`, HTML audit dossier, multi-agent `sync`/`unwrap`, 39 automated tests.
-- **Planned (v0.3):** Streamable HTTP proxying for remote MCP servers, native MCP Elicitation UI approval hooks, and optional live SQLite/Postgres `BEGIN ... ROLLBACK` row-count execution adapter.
 
 ## Development (`pnpm`)
 
@@ -131,5 +140,5 @@ See [`SECURITY.md`](./SECURITY.md) for the formal threat model, [`ARCHITECTURE.m
 pnpm install
 pnpm run typecheck
 pnpm run build
-pnpm test
+pnpm test   # 47 tests across 6 suites
 ```

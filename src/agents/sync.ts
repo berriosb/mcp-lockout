@@ -97,8 +97,15 @@ function isWrappedCommand(command: string, args: string[]): boolean {
   return false;
 }
 
-function unwrapCommandArgs(command: string, args: string[]): { command: string; args: string[] } | null {
+function unwrapCommandArgs(
+  command: string,
+  args: string[],
+): { command?: string; args?: string[]; url?: string } | null {
   if (!isWrappedCommand(command, args)) return null;
+  const urlIdx = args.indexOf("--url");
+  if (urlIdx !== -1 && urlIdx + 1 < args.length) {
+    return { url: args[urlIdx + 1]! };
+  }
   const sepIdx = args.indexOf("--");
   if (sepIdx === -1 || sepIdx + 1 >= args.length) return null;
   const origCmd = args[sepIdx + 1]!;
@@ -218,6 +225,7 @@ export function syncAgentConfigs(options: {
   targets: readonly AgentTarget[];
   lockoutConfigPath: string;
   lockoutBin?: string;
+  includeRemote?: boolean;
   apply: boolean;
 }): SyncChange[] {
   const changes: SyncChange[] = [];
@@ -254,6 +262,32 @@ export function syncAgentConfigs(options: {
 
       for (const [name, cfg] of Object.entries(servers)) {
         if (typeof cfg?.command !== "string") {
+          const remoteUrl = typeof cfg?.url === "string" ? cfg.url : undefined;
+          if (options.includeRemote && remoteUrl) {
+            const nextArgs = [
+              ...binPrefix,
+              "wrap",
+              "--config",
+              absConfig,
+              "--server",
+              name,
+              "--url",
+              remoteUrl,
+            ];
+            changes.push({
+              agentId: target.id,
+              configPath: target.configPath,
+              serverName: name,
+              action: "wrap",
+              before: remoteUrl,
+              after: `${bin} ${nextArgs.join(" ")}`.trim(),
+            });
+            delete cfg.url;
+            cfg.command = bin;
+            cfg.args = nextArgs;
+            modified = true;
+            continue;
+          }
           changes.push({
             agentId: target.id,
             configPath: target.configPath,
@@ -301,6 +335,33 @@ export function syncAgentConfigs(options: {
 
       for (const [name, cfg] of Object.entries(servers)) {
         if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
+          const remoteUrl = typeof cfg?.url === "string" ? cfg.url : undefined;
+          if (options.includeRemote && remoteUrl) {
+            const nextCmd = [
+              bin,
+              ...binPrefix,
+              "wrap",
+              "--config",
+              absConfig,
+              "--server",
+              name,
+              "--url",
+              remoteUrl,
+            ];
+            changes.push({
+              agentId: target.id,
+              configPath: target.configPath,
+              serverName: name,
+              action: "wrap",
+              before: remoteUrl,
+              after: nextCmd.join(" "),
+            });
+            cfg.type = "local";
+            delete cfg.url;
+            cfg.command = nextCmd;
+            modified = true;
+            continue;
+          }
           changes.push({
             agentId: target.id,
             configPath: target.configPath,
@@ -385,17 +446,34 @@ export function unwrapAgentConfigs(options: {
         const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
         const restored = unwrapCommandArgs(cfg.command, args);
         if (!restored) continue;
-        changes.push({
-          agentId: target.id,
-          configPath: target.configPath,
-          serverName: name,
-          action: "unwrap",
-          before: `${cfg.command} ${args.join(" ")}`.trim(),
-          after: `${restored.command} ${restored.args.join(" ")}`.trim(),
-        });
-        cfg.command = restored.command;
-        cfg.args = restored.args;
-        modified = true;
+        if (restored.url) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "unwrap",
+            before: `${cfg.command} ${args.join(" ")}`.trim(),
+            after: restored.url,
+          });
+          delete cfg.command;
+          delete cfg.args;
+          cfg.url = restored.url;
+          modified = true;
+          continue;
+        }
+        if (restored.command) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "unwrap",
+            before: `${cfg.command} ${args.join(" ")}`.trim(),
+            after: `${restored.command} ${(restored.args ?? []).join(" ")}`.trim(),
+          });
+          cfg.command = restored.command;
+          cfg.args = restored.args ?? [];
+          modified = true;
+        }
       }
     } else if (target.format === "opencode-json") {
       const servers = parsed.mcp as Record<string, Record<string, unknown>> | undefined;
@@ -409,17 +487,34 @@ export function unwrapAgentConfigs(options: {
         if (!cmd) continue;
         const restored = unwrapCommandArgs(cmd, args);
         if (!restored) continue;
-        const nextCmd = [restored.command, ...restored.args];
-        changes.push({
-          agentId: target.id,
-          configPath: target.configPath,
-          serverName: name,
-          action: "unwrap",
-          before: cfg.command.map(String).join(" "),
-          after: nextCmd.join(" "),
-        });
-        cfg.command = nextCmd;
-        modified = true;
+        if (restored.url) {
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "unwrap",
+            before: cfg.command.map(String).join(" "),
+            after: restored.url,
+          });
+          cfg.type = "remote";
+          delete cfg.command;
+          cfg.url = restored.url;
+          modified = true;
+          continue;
+        }
+        if (restored.command) {
+          const nextCmd = [restored.command, ...(restored.args ?? [])];
+          changes.push({
+            agentId: target.id,
+            configPath: target.configPath,
+            serverName: name,
+            action: "unwrap",
+            before: cfg.command.map(String).join(" "),
+            after: nextCmd.join(" "),
+          });
+          cfg.command = nextCmd;
+          modified = true;
+        }
       }
     }
 

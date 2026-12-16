@@ -1,7 +1,7 @@
 {
   "name": "mcp-lockout",
-  "version": "0.2.0",
-  "description": "Universal Lockout/Tagout (LOTO) proxy & multi-agent MCP router: automatic preflight dry-runs, 2-phase human approval (plan_hash), rug-pull pinning, path/secret boundaries, and HMAC audit trails.",
+  "version": "0.3.0",
+  "description": "Universal Lockout/Tagout (LOTO) proxy & multi-agent MCP router (stdio + Streamable HTTP): live SQLite ROLLBACK & diff dry-runs, MCP Elicitation, rug-pull pinning, and HMAC audit dossiers.",
   "author": "Bastián Berríos",
   "license": "MIT",
   "type": "module",

@@ -11,6 +11,7 @@ export const SimulatorsConfigSchema = z
     schemaDryRun: z.boolean().default(true),
     fsDiff: z.boolean().default(true),
     sqlPreview: z.boolean().default(true),
+    sqlitePreviewDb: z.string().optional(),
   })
   .default({});
 
@@ -20,11 +21,17 @@ export const BlastRadiusSchema = z
   })
   .default({});
 
+export const ElicitationModeSchema = z.enum(["auto", "always", "never"]).default("auto");
+export type ElicitationMode = z.infer<typeof ElicitationModeSchema>;
+
 export const ServerPolicySchema = z.object({
   command: z.string().min(1).optional(),
   args: z.array(z.string()).default([]),
+  url: z.string().url().optional(),
+  authEnv: z.string().optional(),
   env: z.record(z.string(), z.string()).default({}),
   mode: LockoutModeSchema.optional(),
+  elicitation: ElicitationModeSchema,
   allowTools: z.array(z.string()).default([]),
   denyTools: z.array(z.string()).default([]),
   readOnlyTools: z.array(z.string()).default([]),

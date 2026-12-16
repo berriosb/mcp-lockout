@@ -1,4 +1,3 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import readline from "node:readline";
 import type { ResolvedRuntimePolicy } from "../policy/schema.js";
 import {
@@ -8,7 +7,7 @@ import {
   type McpToolDefinition,
 } from "../policy/evaluator.js";
 import { PlanStore, stripMetaArgs } from "../policy/plan-gate.js";
-import { HmacAuditLog, type AuditStatus } from "../audit/hmac-log.js";
+import { HmacAuditLog, resolveActor, type AuditStatus } from "../audit/hmac-log.js";
 import { inspectPathArgs } from "../security/paths.js";
 import { findSecretArgKeys, redactString, redactValue } from "../security/redactor.js";
 import { SchemaPinStore } from "../security/pinning.js";
@@ -19,22 +18,16 @@ import {
   trySimulateSqlPreview,
   type PreflightSimulation,
 } from "../simulators/preflight.js";
+import { tryEnrichSqlWithLiveSqlite } from "../simulators/sqlite-live.js";
+import {
+  StdioUpstreamBridge,
+  StreamableHttpUpstreamBridge,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type UpstreamBridge,
+} from "./upstream.js";
 
-interface JsonRpcRequest {
-  jsonrpc: "2.0";
-  id?: string | number | null;
-  method: string;
-  params?: Record<string, unknown>;
-}
-
-interface JsonRpcResponse {
-  jsonrpc: "2.0";
-  id: string | number | null;
-  result?: unknown;
-  error?: { code: number; message: string; data?: unknown };
-}
-
-interface PendingUpstreamCall {
+interface PendingCall {
   resolve: (res: JsonRpcResponse) => void;
   reject: (err: Error) => void;
 }
@@ -43,9 +36,13 @@ const HEALTH_TOOL_NAME = "lockout_health";
 
 export interface StdioProxyOptions {
   policy: ResolvedRuntimePolicy;
-  upstreamCommand: string;
-  upstreamArgs: string[];
+  upstreamCommand?: string;
+  upstreamArgs?: string[];
   upstreamEnv?: Record<string, string>;
+  upstreamUrl?: string;
+  upstreamAuthEnv?: string;
+  upstreamHeaders?: Record<string, string>;
+  elicitationTimeoutMs?: number;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
   errOutput?: NodeJS.WritableStream;
@@ -56,30 +53,48 @@ export class StdioLockoutProxy {
   private readonly audit: HmacAuditLog;
   private readonly plans: PlanStore;
   private readonly pins: SchemaPinStore;
-  private readonly upstreamCommand: string;
-  private readonly upstreamArgs: string[];
-  private readonly upstreamEnv: Record<string, string>;
+  private readonly bridge: UpstreamBridge;
+  private readonly elicitationTimeoutMs: number;
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly errOutput: NodeJS.WritableStream;
 
-  private child: ChildProcessWithoutNullStreams | null = null;
   private clientLabel = "unknown-client";
+  private clientSupportsElicitation = false;
+  private protocolVersion = "2025-11-25";
   private toolCatalog = new Map<string, McpToolDefinition>();
   private quarantinedTools = new Map<string, string>();
   private catalogLoaded = false;
   private internalIdCounter = 1;
-  private pendingInternal = new Map<string, PendingUpstreamCall>();
+  private clientReqIdCounter = 1;
+  private pendingUpstream = new Map<string, PendingCall>();
+  private pendingClientRequests = new Map<string, PendingCall>();
   private clientInterceptedIds = new Map<string, { method: string; originalId: string | number | null }>();
 
   constructor(options: StdioProxyOptions) {
     this.policy = options.policy;
-    this.upstreamCommand = options.upstreamCommand;
-    this.upstreamArgs = options.upstreamArgs;
-    this.upstreamEnv = options.upstreamEnv ?? {};
+    this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? 60_000;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
     this.errOutput = options.errOutput ?? process.stderr;
+
+    const remoteUrl = options.upstreamUrl ?? this.policy.server.url;
+    if (remoteUrl) {
+      this.bridge = new StreamableHttpUpstreamBridge(
+        remoteUrl,
+        options.upstreamAuthEnv ?? this.policy.server.authEnv,
+        options.upstreamHeaders,
+      );
+    } else if (options.upstreamCommand) {
+      this.bridge = new StdioUpstreamBridge(
+        options.upstreamCommand,
+        options.upstreamArgs ?? [],
+        { ...this.policy.server.env, ...(options.upstreamEnv ?? {}) },
+        this.errOutput,
+      );
+    } else {
+      throw new Error("StdioLockoutProxy requires either upstreamCommand or upstreamUrl.");
+    }
 
     this.audit = new HmacAuditLog({
       logPath: this.policy.auditPath,
@@ -97,28 +112,17 @@ export class StdioLockoutProxy {
   }
 
   start(): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const child = spawn(this.upstreamCommand, this.upstreamArgs, {
-        env: { ...process.env, ...this.policy.server.env, ...this.upstreamEnv },
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      this.child = child;
-
-      child.stderr.on("data", (chunk: Buffer) => {
-        this.errOutput.write(chunk);
-      });
-
-      child.on("error", (err) => {
-        this.errOutput.write(`[mcp-lockout] Failed to spawn upstream "${this.upstreamCommand}": ${err.message}\n`);
-        reject(err);
-      });
-
-      const upstreamRl = readline.createInterface({ input: child.stdout });
-      upstreamRl.on("line", (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-        this.handleUpstreamLine(trimmed);
-      });
+    return new Promise((resolve) => {
+      this.bridge.start(
+        (msg) => this.handleUpstreamMessage(msg),
+        (code) => {
+          for (const [, pending] of this.pendingUpstream) {
+            pending.reject(new Error(`Upstream bridge exited (code ${code})`));
+          }
+          this.pendingUpstream.clear();
+          resolve(code);
+        },
+      );
 
       const clientRl = readline.createInterface({ input: this.input });
       clientRl.on("line", (line) => {
@@ -128,54 +132,73 @@ export class StdioLockoutProxy {
       });
 
       clientRl.on("close", () => {
-        if (this.child && !this.child.killed) {
-          this.child.stdin.end();
-          this.child.kill("SIGTERM");
-        }
-      });
-
-      child.on("exit", (code) => {
-        for (const [, pending] of this.pendingInternal) {
-          pending.reject(new Error(`Upstream process exited (code ${code ?? "null"})`));
-        }
-        this.pendingInternal.clear();
-        resolve(code ?? 0);
+        this.bridge.stop();
       });
     });
   }
 
   stop(): void {
-    if (this.child && !this.child.killed) {
-      this.child.kill("SIGTERM");
-    }
+    this.bridge.stop();
   }
 
   private writeClient(msg: unknown): void {
     this.output.write(`${JSON.stringify(msg)}\n`);
   }
 
-  private writeUpstream(msg: unknown): void {
-    if (!this.child || this.child.killed) {
-      throw new Error("Upstream MCP server is not running.");
-    }
-    this.child.stdin.write(`${JSON.stringify(msg)}\n`);
+  private sendUpstream(msg: Record<string, unknown>): void {
+    void this.bridge.send(msg).catch((err) => {
+      this.errOutput.write(
+        `[mcp-lockout] Upstream send error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    });
   }
 
   private callUpstreamInternal(method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> {
     const internalId = `__lockout_${this.internalIdCounter++}`;
     return new Promise((resolve, reject) => {
-      this.pendingInternal.set(internalId, { resolve, reject });
-      try {
-        this.writeUpstream({
+      this.pendingUpstream.set(internalId, { resolve, reject });
+      void this.bridge
+        .send({
           jsonrpc: "2.0",
           id: internalId,
           method,
           ...(params ? { params } : {}),
+        })
+        .catch((err) => {
+          this.pendingUpstream.delete(internalId);
+          reject(err instanceof Error ? err : new Error(String(err)));
         });
-      } catch (err) {
-        this.pendingInternal.delete(internalId);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+    });
+  }
+
+  /**
+   * Sends a server-initiated JSON-RPC request to the MCP client (used for MCP Elicitation).
+   */
+  private callClientElicitation(params: Record<string, unknown>): Promise<JsonRpcResponse> {
+    const reqId = `__lockout_elicit_${this.clientReqIdCounter++}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingClientRequests.delete(reqId);
+        reject(new Error(`MCP Elicitation timed out after ${this.elicitationTimeoutMs}ms`));
+      }, this.elicitationTimeoutMs);
+
+      this.pendingClientRequests.set(reqId, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+
+      this.writeClient({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "elicitation/create",
+        params,
+      });
     });
   }
 
@@ -214,18 +237,11 @@ export class StdioLockoutProxy {
     }
   }
 
-  private handleUpstreamLine(line: string): void {
-    let msg: Record<string, unknown>;
-    try {
-      msg = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      return;
-    }
-
+  private handleUpstreamMessage(msg: Record<string, unknown>): void {
     const id = msg.id;
-    if (typeof id === "string" && this.pendingInternal.has(id)) {
-      const pending = this.pendingInternal.get(id)!;
-      this.pendingInternal.delete(id);
+    if (typeof id === "string" && this.pendingUpstream.has(id)) {
+      const pending = this.pendingUpstream.get(id)!;
+      this.pendingUpstream.delete(id);
       pending.resolve(msg as unknown as JsonRpcResponse);
       return;
     }
@@ -285,7 +301,7 @@ export class StdioLockoutProxy {
           reason,
         });
       } catch {
-        // Non-fatal during list; enforced fail-closed on tools/call
+        // Non-fatal during list
       }
     }
 
@@ -293,18 +309,12 @@ export class StdioLockoutProxy {
 
     for (const t of tools) {
       this.toolCatalog.set(t.name, t);
-      if (this.quarantinedTools.has(t.name)) {
-        continue;
-      }
-      if (!isToolAllowedByList(t.name, this.policy.server)) {
-        continue;
-      }
+      if (this.quarantinedTools.has(t.name)) continue;
+      if (!isToolAllowedByList(t.name, this.policy.server)) continue;
+
       const effect = classifyTool(t.name, this.policy.server, t);
       if (effect === "blocked") continue;
-
-      if (this.policy.effectiveMode === "readonly" && effect === "mutate") {
-        continue;
-      }
+      if (this.policy.effectiveMode === "readonly" && effect === "mutate") continue;
 
       const tag =
         effect === "mutate" && this.policy.effectiveMode === "lockout"
@@ -320,7 +330,7 @@ export class StdioLockoutProxy {
       visible.push({
         name: HEALTH_TOOL_NAME,
         description:
-          "Read-only security posture report for mcp-lockout (effective mode, workspace boundary, schema pins, pending plans, HMAC audit chain integrity).",
+          "Read-only security posture report for mcp-lockout (effective mode, transport, elicitation support, workspace boundary, schema pins, pending plans, HMAC audit chain integrity).",
         inputSchema: { type: "object", properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false },
       });
@@ -336,14 +346,31 @@ export class StdioLockoutProxy {
       const tools = (res.result as { tools?: McpToolDefinition[] } | undefined)?.tools ?? [];
       this.filterAndRegisterTools(tools);
     } catch {
-      // Fail-closed: unknown tools will be classified as mutate
+      // Fail-closed: unknown tools default to mutate
+    }
+  }
+
+  private captureClientMetadata(params?: Record<string, unknown>): void {
+    if (!params) return;
+    const clientInfo = params.clientInfo as { name?: string; version?: string } | undefined;
+    if (clientInfo?.name) {
+      this.clientLabel = clientInfo.version
+        ? `${clientInfo.name}@${clientInfo.version}`
+        : clientInfo.name;
+    }
+    if (typeof params.protocolVersion === "string") {
+      this.protocolVersion = params.protocolVersion;
+    }
+    const caps = params.capabilities as Record<string, unknown> | undefined;
+    if (caps && caps.elicitation !== undefined && caps.elicitation !== false) {
+      this.clientSupportsElicitation = true;
     }
   }
 
   private async handleClientLine(line: string): Promise<void> {
-    let req: JsonRpcRequest;
+    let raw: Record<string, unknown>;
     try {
-      req = JSON.parse(line) as JsonRpcRequest;
+      raw = JSON.parse(line) as Record<string, unknown>;
     } catch {
       this.writeClient({
         jsonrpc: "2.0",
@@ -353,20 +380,32 @@ export class StdioLockoutProxy {
       return;
     }
 
-    if (req.method === "initialize") {
-      const clientInfo = req.params?.clientInfo as { name?: string; version?: string } | undefined;
-      if (clientInfo?.name) {
-        this.clientLabel = clientInfo.version
-          ? `${clientInfo.name}@${clientInfo.version}`
-          : clientInfo.name;
-      }
-      this.writeUpstream(req);
+    // Check if this is a client RESPONSE to our server-initiated `elicitation/create` request
+    if (typeof raw.method !== "string" && typeof raw.id === "string" && this.pendingClientRequests.has(raw.id)) {
+      const pending = this.pendingClientRequests.get(raw.id)!;
+      this.pendingClientRequests.delete(raw.id);
+      pending.resolve(raw as unknown as JsonRpcResponse);
       return;
+    }
+
+    const req = raw as unknown as JsonRpcRequest;
+
+    // Support both legacy `initialize` (2025-11-25) and stateless `server/discover` (2026-07-28)
+    if (req.method === "initialize" || req.method === "server/discover") {
+      this.captureClientMetadata(req.params);
+      this.sendUpstream(raw);
+      return;
+    }
+
+    // 2026-07-28 stateless clients may declare capabilities in _meta on every request
+    const meta = req.params?._meta as Record<string, unknown> | undefined;
+    if (meta) {
+      this.captureClientMetadata(meta);
     }
 
     if (req.method === "tools/list" && req.id !== undefined) {
       this.clientInterceptedIds.set(String(req.id), { method: "tools/list", originalId: req.id });
-      this.writeUpstream(req);
+      this.sendUpstream(raw);
       return;
     }
 
@@ -375,7 +414,7 @@ export class StdioLockoutProxy {
       return;
     }
 
-    this.writeUpstream(req);
+    this.sendUpstream(raw);
   }
 
   private buildToolResult(
@@ -399,6 +438,13 @@ export class StdioLockoutProxy {
     });
   }
 
+  private shouldUseElicitation(): boolean {
+    const mode = this.policy.server.elicitation;
+    if (mode === "never") return false;
+    if (mode === "always") return true;
+    return this.clientSupportsElicitation;
+  }
+
   private async handleToolCall(req: JsonRpcRequest): Promise<void> {
     const id = req.id ?? null;
     const params = req.params ?? {};
@@ -416,6 +462,10 @@ export class StdioLockoutProxy {
       this.buildToolResult(id, {
         status: "ok",
         server: this.policy.serverName,
+        transport: this.bridge.transportKind,
+        protocolVersion: this.protocolVersion,
+        clientSupportsElicitation: this.clientSupportsElicitation,
+        elicitationMode: this.policy.server.elicitation,
         effectiveMode: this.policy.effectiveMode,
         deploymentReadonly: this.policy.deploymentReadonly,
         workspaceRoot: this.policy.workspaceRoot,
@@ -431,33 +481,15 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // Lazy-load upstream tool definitions if client skipped tools/list
     await this.ensureCatalogLoaded();
 
     // 0. Quarantined by rug-pull / tool-poisoning guard
     if (this.quarantinedTools.has(toolName)) {
       const reason = this.quarantinedTools.get(toolName)!;
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: "mutate",
-          status: "blocked_rug_pull",
-          reason,
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_rug_pull", reason, args })) {
         return;
       }
-      this.buildToolResult(
-        id,
-        {
-          lockout: "BLOCKED_RUG_PULL",
-          server: this.policy.serverName,
-          tool: toolName,
-          message: reason,
-        },
-        true,
-      );
+      this.buildToolResult(id, { lockout: "BLOCKED_RUG_PULL", server: this.policy.serverName, tool: toolName, message: reason }, true);
       return;
     }
 
@@ -466,27 +498,10 @@ export class StdioLockoutProxy {
 
     // 1. Blocked by allow/deny/blocked policy
     if (classification === "blocked") {
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: "mutate",
-          status: "blocked_policy",
-          reason: "Tool is denied or not allowlisted by mcp-lockout policy.",
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_policy", reason: "Tool is denied or not allowlisted by mcp-lockout policy.", args })) {
         return;
       }
-      this.buildToolResult(
-        id,
-        {
-          lockout: "BLOCKED_POLICY",
-          server: this.policy.serverName,
-          tool: toolName,
-          message: `Tool "${toolName}" is blocked by mcp-lockout policy.`,
-        },
-        true,
-      );
+      this.buildToolResult(id, { lockout: "BLOCKED_POLICY", server: this.policy.serverName, tool: toolName, message: `Tool "${toolName}" is blocked by mcp-lockout policy.` }, true);
       return;
     }
 
@@ -494,15 +509,7 @@ export class StdioLockoutProxy {
     if (this.policy.server.blockSecretArgs) {
       const secretKeys = findSecretArgKeys(args, this.policy.config.redactKeys);
       if (secretKeys.length > 0) {
-        if (
-          !this.recordAuditSafe(id, {
-            tool: toolName,
-            effect: classification,
-            status: "blocked_secret",
-            reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`,
-            args,
-          })
-        ) {
+        if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_secret", reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`, args })) {
           return;
         }
         this.buildToolResult(
@@ -511,8 +518,7 @@ export class StdioLockoutProxy {
             lockout: "BLOCKED_SECRET_ARG",
             tool: toolName,
             keys: secretKeys,
-            message:
-              "Passing secrets/tokens/passwords as MCP tool arguments is forbidden. Inject credentials via server environment variables.",
+            message: "Passing secrets/tokens/passwords as MCP tool arguments is forbidden. Inject credentials via server environment variables.",
           },
           true,
         );
@@ -520,19 +526,11 @@ export class StdioLockoutProxy {
       }
     }
 
-    // 3. Workspace path containment (applies to BOTH reads and writes!)
+    // 3. Workspace path containment
     const pathCheck = inspectPathArgs(args, this.policy.server.pathArgs, this.policy.workspaceRoot);
     if (pathCheck.violations.length > 0) {
       const first = pathCheck.violations[0]!;
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: classification,
-          status: "blocked_path",
-          reason: first.reason,
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_path", reason: first.reason, args })) {
         return;
       }
       this.buildToolResult(
@@ -556,26 +554,12 @@ export class StdioLockoutProxy {
           name: toolName,
           arguments: stripMetaArgs(args),
         });
-        if (
-          !this.recordAuditSafe(id, {
-            tool: toolName,
-            effect: "read",
-            status: res.error ? "upstream_error" : "allowed_read",
-            args,
-          })
-        ) {
+        if (!this.recordAuditSafe(id, { tool: toolName, effect: "read", status: res.error ? "upstream_error" : "allowed_read", args })) {
           return;
         }
         this.forwardSanitizedResponse(id, res);
       } catch (err) {
-        this.buildToolResult(
-          id,
-          {
-            lockout: "UPSTREAM_ERROR",
-            message: err instanceof Error ? err.message : String(err),
-          },
-          true,
-        );
+        this.buildToolResult(id, { lockout: "UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) }, true);
       }
       return;
     }
@@ -612,15 +596,7 @@ export class StdioLockoutProxy {
     // 6. Blast-radius array cap
     const blast = checkBlastRadius(args, this.policy.server.blastRadius.maxArrayItems);
     if (blast.exceeded) {
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: "mutate",
-          status: "blocked_blast_radius",
-          reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`,
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_blast_radius", reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`, args })) {
         return;
       }
       this.buildToolResult(
@@ -640,14 +616,7 @@ export class StdioLockoutProxy {
 
     // 7. Permissive mode -> forward directly with audit
     if (this.policy.effectiveMode === "permissive") {
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: "mutate",
-          status: "permissive_execute",
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "permissive_execute", args })) {
         return;
       }
       const res = await this.callUpstreamInternal("tools/call", {
@@ -658,7 +627,7 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 7b. Explicit native dry-run call (`dry_run: true`) passes straight through as simulation without creating a stale pending lock
+    // 7b. Explicit native dry-run call (`dry_run: true`) passes straight through
     const cleanArgs = stripMetaArgs(args);
     const nativeDryRunParam = this.policy.server.simulators.schemaDryRun
       ? detectNativeDryRunParam(toolDef)
@@ -683,29 +652,13 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 8. LOCKOUT mode: check if an exact single-use human approval exists
+    // 8. LOCKOUT mode: check existing out-of-band human approval
     const approval = this.plans.tryConsumeApproval(this.policy.serverName, toolName, args);
     if (approval.tampered) {
-      if (
-        !this.recordAuditSafe(id, {
-          tool: toolName,
-          effect: "mutate",
-          status: "blocked_tamper",
-          reason: approval.reason,
-          args,
-        })
-      ) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_tamper", reason: approval.reason, args })) {
         return;
       }
-      this.buildToolResult(
-        id,
-        {
-          lockout: "BLOCKED_PLAN_HASH_MISMATCH",
-          tool: toolName,
-          message: approval.reason,
-        },
-        true,
-      );
+      this.buildToolResult(id, { lockout: "BLOCKED_PLAN_HASH_MISMATCH", tool: toolName, message: approval.reason }, true);
       return;
     }
 
@@ -730,17 +683,25 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 9. No human approval yet -> run 3-level Preflight Simulation and LOCK OUT mutation
+    // 9. No approval yet -> run 3-level Preflight Simulation
     const argsRedacted = redactValue(cleanArgs, this.policy.config.redactKeys);
     let sim: PreflightSimulation | null = null;
-    let nativeDryRunOutput: unknown = undefined;
 
     if (this.policy.server.simulators.fsDiff) {
       sim = trySimulateFsDiff(toolName, cleanArgs, this.policy.workspaceRoot);
     }
 
     if (!sim && this.policy.server.simulators.sqlPreview) {
-      sim = trySimulateSqlPreview(toolName, cleanArgs);
+      const staticSql = trySimulateSqlPreview(toolName, cleanArgs);
+      if (staticSql) {
+        const liveSql = await tryEnrichSqlWithLiveSqlite(
+          cleanArgs,
+          staticSql,
+          this.policy.workspaceRoot,
+          this.policy.server.simulators.sqlitePreviewDb,
+        );
+        sim = liveSql ?? staticSql;
+      }
     }
 
     if (!sim && nativeDryRunParam) {
@@ -749,7 +710,6 @@ export class StdioLockoutProxy {
         name: toolName,
         arguments: dryArgs,
       });
-      nativeDryRunOutput = dryRes.result ?? dryRes.error;
       sim = {
         level: 2,
         adapter: "schema-dryrun",
@@ -757,7 +717,7 @@ export class StdioLockoutProxy {
         summary: `Forced native "${nativeDryRunParam}=true" dry-run on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
         details: {
           injectedParam: nativeDryRunParam,
-          nativeDryRunResult: nativeDryRunOutput,
+          nativeDryRunResult: dryRes.result ?? dryRes.error,
         },
       };
     }
@@ -787,6 +747,100 @@ export class StdioLockoutProxy {
       return;
     }
 
+    // 10. Optional native MCP Elicitation (in-client 1-click human approval!)
+    if (this.shouldUseElicitation()) {
+      try {
+        const diffExcerpt =
+          typeof sim.details.unifiedDiff === "string"
+            ? `\n\nDiff preview:\n${sim.details.unifiedDiff.slice(0, 1200)}`
+            : "";
+        const elicitRes = await this.callClientElicitation({
+          message: `[mcp-lockout | ${sim.risk} RISK] ${this.policy.serverName}.${toolName}\n${sim.summary}\nPlan hash: ${plan.shortHash}${diffExcerpt}`,
+          requestedSchema: {
+            type: "object",
+            properties: {
+              approve: {
+                type: "boolean",
+                title: `Release single-use lockout (${plan.shortHash}) and execute?`,
+                default: false,
+              },
+            },
+            required: ["approve"],
+          },
+        });
+
+        if (!elicitRes.error && elicitRes.result && typeof elicitRes.result === "object") {
+          const er = elicitRes.result as { action?: string; content?: { approve?: boolean } };
+          if (er.action === "accept" && er.content?.approve === true) {
+            const operator = `elicitation:${resolveActor()}`;
+            this.plans.approve(plan.shortHash, operator);
+            const consumed = this.plans.tryConsumeApproval(this.policy.serverName, toolName, cleanArgs);
+            if (consumed.approved) {
+              if (
+                !this.recordAuditSafe(id, {
+                  tool: toolName,
+                  effect: "governance",
+                  status: "plan_approved",
+                  planHash: plan.planHash,
+                  reason: `Approved in-client via MCP Elicitation by ${operator}`,
+                })
+              ) {
+                return;
+              }
+              if (
+                !this.recordAuditSafe(id, {
+                  tool: toolName,
+                  effect: "mutate",
+                  status: "approved_execute",
+                  planHash: plan.planHash,
+                  reason: `Released via MCP Elicitation (${operator})`,
+                  args: cleanArgs,
+                })
+              ) {
+                return;
+              }
+              const liveRes = await this.callUpstreamInternal("tools/call", {
+                name: toolName,
+                arguments: cleanArgs,
+              });
+              this.forwardSanitizedResponse(id, liveRes);
+              return;
+            }
+          } else {
+            this.plans.reject(plan.shortHash);
+            if (
+              !this.recordAuditSafe(id, {
+                tool: toolName,
+                effect: "mutate",
+                status: "blocked_elicitation_declined",
+                planHash: plan.planHash,
+                reason: `Human operator declined/cancelled via MCP Elicitation (action=${er.action ?? "unknown"}).`,
+                args: cleanArgs,
+              })
+            ) {
+              return;
+            }
+            this.buildToolResult(
+              id,
+              {
+                lockout: "BLOCKED_ELICITATION_DECLINED",
+                executedUpstreamMutation: false,
+                planHash: plan.planHash,
+                shortHash: plan.shortHash,
+                action: er.action ?? "decline",
+                message: `Operator declined mutation "${this.policy.serverName}.${toolName}" via MCP Elicitation.`,
+              },
+              true,
+            );
+            return;
+          }
+        }
+      } catch {
+        // Client does not support elicitation or timed out -> fall back fail-closed to 2-phase plan_hash!
+      }
+    }
+
+    // 11. Fail-closed 2-phase Lockout/Tagout response (watch / approve CLI)
     this.buildToolResult(
       id,
       {

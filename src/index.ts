@@ -76,4 +76,14 @@ export {
 } from "./audit/html-report.js";
 export { withFileLock, writeFileAtomic, type LockOptions } from "./utils/file-lock.js";
 export { runInteractiveDemo } from "./cli/demo.js";
+export { tryEnrichSqlWithLiveSqlite } from "./simulators/sqlite-live.js";
+export {
+  StdioUpstreamBridge,
+  StreamableHttpUpstreamBridge,
+  parseSseJsonMessages,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type UpstreamBridge,
+} from "./proxy/upstream.js";
+
 

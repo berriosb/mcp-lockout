@@ -2,6 +2,15 @@
 
 All notable changes to `mcp-lockout` are documented in this file.
 
+## [0.3.0] - 2026-12-16
+
+### Major Features
+- **Native MCP Elicitation (`elicitation/create`) & MCP `2026-07-28` Support:** Detects client elicitation capability (Claude Code, OpenCode, Antigravity, Codex, VS Code) and prompts the operator in-client with preflight risk, diff/row-count impact, and `plan_hash` for 1-click single-use release — falling back fail-closed to 2-phase `watch`/`approve` on clients without elicitation. Also supports `2026-07-28` `server/discover` and per-request `_meta` capabilities.
+- **Streamable HTTP Remote MCP Proxy (`mcp-lockout wrap --url <https://...>`):** Decoupled `UpstreamBridge` (`src/proxy/upstream.ts`) bridges local `stdio` clients to remote Streamable HTTP MCP servers with JSON + SSE (`text/event-stream`) parsing, `Mcp-Session-Id` propagation, `2026-07-28` `Mcp-Method`/`Mcp-Name` headers, and environment-sourced Bearer auth (`--auth-env`). Added opt-in `--include-remote` to `mcp-lockout sync` and clean URL restoration in `unwrap`.
+- **Live Transactional SQLite `BEGIN ... ROLLBACK` Simulator (`src/simulators/sqlite-live.ts`):** Uses Node 22 built-in `node:sqlite` (zero dependencies, graceful Node 20 fallback) to run single DML statements inside an immediately rolled-back transaction and report exact affected row counts and table percentage with zero committed changes.
+- **Enterprise Showcase & Visual Dossier:** Upgraded `mcp-lockout demo` with a live 120-row SQLite `invoices` database (`48 of 120 rows (40%)`), added [`docs/audit-dossier.png`](./docs/audit-dossier.png) preview in `README.md`, and added [`examples/powerbi-and-ops.yaml`](./examples/powerbi-and-ops.yaml) unifying `powerbi-orchestrator-mcp`, SQL, filesystem, and remote GitHub MCP.
+- **Tests:** Expanded test suite to **47 automated tests** across 6 suites (`tests/v03.test.ts` adds live SQLite rollback, Elicitation accept/decline/fallback, Streamable HTTP JSON+SSE proxy, and remote sync/unwrap coverage).
+
 ## [0.2.0] - 2026-12-16
 
 ### Security & Reliability Hardening

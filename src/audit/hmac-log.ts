@@ -20,6 +20,7 @@ export type AuditStatus =
   | "blocked_secret"
   | "blocked_tamper"
   | "blocked_rug_pull"
+  | "blocked_elicitation_declined"
   | "blocked_blast_radius"
   | "upstream_error";
 
