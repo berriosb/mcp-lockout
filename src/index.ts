@@ -62,3 +62,18 @@ export {
   type DiscoveredServer,
   type SyncChange,
 } from "./agents/sync.js";
+export {
+  SchemaPinStore,
+  computeToolFingerprint,
+  detectPoisonedDescription,
+  type PinCheckOutcome,
+  type ToolPinRecord,
+} from "./security/pinning.js";
+export {
+  renderAuditReportHtml,
+  writeAuditReport,
+  type AuditReportInput,
+} from "./audit/html-report.js";
+export { withFileLock, writeFileAtomic, type LockOptions } from "./utils/file-lock.js";
+export { runInteractiveDemo } from "./cli/demo.js";
+

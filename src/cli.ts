@@ -13,6 +13,8 @@ import {
   tailAuditLog,
   verifyAuditLog,
 } from "./audit/hmac-log.js";
+import { writeAuditReport } from "./audit/html-report.js";
+import { SchemaPinStore } from "./security/pinning.js";
 import { StdioLockoutProxy } from "./proxy/stdio-proxy.js";
 import {
   buildStarterYaml,
@@ -21,19 +23,23 @@ import {
   syncAgentConfigs,
   unwrapAgentConfigs,
 } from "./agents/sync.js";
+import { runWatchConsole } from "./cli/watch.js";
+import { runInteractiveDemo } from "./cli/demo.js";
 
 const HELP = `mcp-lockout — Industrial Lockout/Tagout (LOTO) proxy & multi-agent MCP router
 
 Usage:
   mcp-lockout wrap [--config <file>] [--server <name>] [--readonly] -- <cmd> [args...]
+  mcp-lockout demo [--report <audit-report.html>]
+  mcp-lockout watch [--config <file>]
   mcp-lockout init [--out mcp-lockout.yaml] [--apply]
   mcp-lockout sync [--config mcp-lockout.yaml] [--bin <mcp-lockout|npx>] [--apply]
   mcp-lockout unwrap [--apply]
   mcp-lockout pending [--config <file>]
   mcp-lockout approve <plan-hash-prefix> [--config <file>]
   mcp-lockout reject <plan-hash-prefix> [--config <file>]
-  mcp-lockout audit verify [--config <file>]
-  mcp-lockout audit tail [--limit 20] [--config <file>]
+  mcp-lockout pin <list|reset> [server] [--config <file>]
+  mcp-lockout audit <verify|tail|report> [--limit 20] [--out <file.html>] [--config <file>]
   mcp-lockout status [--config <file>]
 
 Environment:
@@ -59,6 +65,20 @@ async function main(): Promise<void> {
   if (!cmd || cmd === "-h" || cmd === "--help") {
     process.stdout.write(HELP);
     process.exit(0);
+  }
+
+  if (cmd === "demo") {
+    const reportOut = parseFlagValue(argv.slice(1), "--report");
+    await runInteractiveDemo({ reportOut });
+    return;
+  }
+
+  if (cmd === "watch") {
+    const configPath = parseFlagValue(argv.slice(1), "--config");
+    const config = loadConfigFile(configPath);
+    const policy = resolveRuntimePolicy(config, "watch");
+    await runWatchConsole(policy);
+    return;
   }
 
   if (cmd === "wrap") {
@@ -151,6 +171,46 @@ async function main(): Promise<void> {
       process.stdout.write("\nNo files modified. Re-run with `--apply` to restore original agent configs.\n");
     }
     return;
+  }
+
+  if (cmd === "pin") {
+    const sub = argv[1];
+    const subArgs = argv.slice(2);
+    const configPath = parseFlagValue(subArgs, "--config");
+    const config = loadConfigFile(configPath);
+    const policy = resolveRuntimePolicy(config, "cli");
+    const pinStore = new SchemaPinStore(policy.stateDir);
+
+    if (sub === "list") {
+      const pins = pinStore.listPins();
+      const servers = Object.keys(pins);
+      if (servers.length === 0) {
+        process.stdout.write("No tool schemas pinned yet.\n");
+        return;
+      }
+      for (const srv of servers) {
+        const tools = pins[srv] ?? {};
+        process.stdout.write(`[${srv}] (${Object.keys(tools).length} pinned tools)\n`);
+        for (const [tool, rec] of Object.entries(tools)) {
+          process.stdout.write(`  ${tool}  sha256=${rec.sha256.slice(0, 12)}  pinnedAt=${rec.pinnedAt}\n`);
+        }
+      }
+      return;
+    }
+
+    if (sub === "reset") {
+      const targetServer = subArgs[0] && !subArgs[0].startsWith("-") ? subArgs[0] : undefined;
+      const cleared = pinStore.resetServer(targetServer);
+      process.stdout.write(
+        targetServer
+          ? `Cleared ${cleared} schema pin(s) for server "${targetServer}".\n`
+          : `Cleared ${cleared} schema pin(s) across all servers.\n`,
+      );
+      return;
+    }
+
+    process.stderr.write("Usage: mcp-lockout pin <list|reset> [server]\n");
+    process.exit(2);
   }
 
   if (cmd === "pending") {
@@ -258,7 +318,28 @@ async function main(): Promise<void> {
       return;
     }
 
-    process.stderr.write("Usage: mcp-lockout audit <verify|tail>\n");
+    if (sub === "report") {
+      const outPath = parseFlagValue(subArgs, "--out") ?? "mcp-lockout-audit.html";
+      const key = resolveOrCreateHmacKey(policy.stateDir, config.audit.hmacKeyEnv);
+      const verifyResult = verifyAuditLog(policy.auditPath, key);
+      const entries = tailAuditLog(policy.auditPath, 5000);
+      const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
+      const pins = new SchemaPinStore(policy.stateDir).listPins();
+      const abs = writeAuditReport(outPath, {
+        generatedAt: new Date().toISOString(),
+        auditPath: policy.auditPath,
+        workspaceRoot: policy.workspaceRoot,
+        effectiveMode: policy.effectiveMode,
+        verifyResult,
+        entries,
+        pendingPlans: store.list(["pending"]),
+        pins,
+      });
+      process.stdout.write(`Audit dossier written to ${abs} (${entries.length} events, chain=${verifyResult.valid ? "VALID" : "TAMPERED"})\n`);
+      return;
+    }
+
+    process.stderr.write("Usage: mcp-lockout audit <verify|tail|report>\n");
     process.exit(2);
   }
 
@@ -269,6 +350,8 @@ async function main(): Promise<void> {
     const key = resolveOrCreateHmacKey(policy.stateDir, config.audit.hmacKeyEnv);
     const auditRes = verifyAuditLog(policy.auditPath, key);
     const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
+    const pins = new SchemaPinStore(policy.stateDir).listPins();
+    const totalPins = Object.values(pins).reduce((acc, s) => acc + Object.keys(s).length, 0);
     const targets = getDefaultAgentTargets();
     const discovered = discoverServers(targets);
 
@@ -282,6 +365,7 @@ async function main(): Promise<void> {
           auditFailClosed: config.audit.failClosed,
           auditChainValid: auditRes.valid,
           auditEntries: auditRes.entries,
+          pinnedToolSchemas: totalPins,
           pendingPlans: store.list(["pending"]).length,
           approvedPlans: store.list(["approved"]).length,
           detectedAgentConfigs: targets.filter((t) => t.exists).map((t) => ({ id: t.id, path: t.configPath })),

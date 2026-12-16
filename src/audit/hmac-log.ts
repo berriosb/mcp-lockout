@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { canonicalJson } from "../utils/canonical.js";
+import { withFileLock } from "../utils/file-lock.js";
 import { redactValue } from "../security/redactor.js";
 
 export type AuditStatus =
@@ -18,6 +19,7 @@ export type AuditStatus =
   | "blocked_path"
   | "blocked_secret"
   | "blocked_tamper"
+  | "blocked_rug_pull"
   | "blocked_blast_radius"
   | "upstream_error";
 
@@ -61,13 +63,15 @@ export function resolveOrCreateHmacKey(stateDir: string, envVarName: string): st
   if (fromEnv) return fromEnv;
 
   const keyFile = path.join(stateDir, "audit.key");
-  if (fs.existsSync(keyFile)) {
-    return fs.readFileSync(keyFile, "utf8").trim();
-  }
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  const generated = randomBytes(32).toString("hex");
-  fs.writeFileSync(keyFile, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
-  return generated;
+  return withFileLock(keyFile, () => {
+    if (fs.existsSync(keyFile)) {
+      return fs.readFileSync(keyFile, "utf8").trim();
+    }
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const generated = randomBytes(32).toString("hex");
+    fs.writeFileSync(keyFile, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+    return generated;
+  });
 }
 
 function computeEntryHmac(
@@ -126,31 +130,33 @@ export class HmacAuditLog {
     args?: unknown;
   }): AuditEntry | null {
     try {
-      fs.mkdirSync(path.dirname(this.logPath), { recursive: true, mode: 0o700 });
-      const { seq, prevHmac } = this.readLastLink();
-      const body: Omit<AuditEntry, "hmac"> = {
-        seq: seq + 1,
-        ts: new Date().toISOString(),
-        actor: input.actor ?? resolveActor(),
-        client: input.client,
-        server: input.server,
-        tool: input.tool,
-        effect: input.effect,
-        status: input.status,
-        ...(input.planHash ? { planHash: input.planHash } : {}),
-        ...(input.reason ? { reason: input.reason } : {}),
-        ...(input.args !== undefined
-          ? { argsRedacted: redactValue(input.args, this.extraRedactKeys) }
-          : {}),
-        prevHmac,
-      };
-      const hmac = computeEntryHmac(this.key, prevHmac, body);
-      const entry: AuditEntry = { ...body, hmac };
-      fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, {
-        encoding: "utf8",
-        mode: 0o600,
+      return withFileLock(this.logPath, () => {
+        fs.mkdirSync(path.dirname(this.logPath), { recursive: true, mode: 0o700 });
+        const { seq, prevHmac } = this.readLastLink();
+        const body: Omit<AuditEntry, "hmac"> = {
+          seq: seq + 1,
+          ts: new Date().toISOString(),
+          actor: input.actor ?? resolveActor(),
+          client: input.client,
+          server: input.server,
+          tool: input.tool,
+          effect: input.effect,
+          status: input.status,
+          ...(input.planHash ? { planHash: input.planHash } : {}),
+          ...(input.reason ? { reason: input.reason } : {}),
+          ...(input.args !== undefined
+            ? { argsRedacted: redactValue(input.args, this.extraRedactKeys) }
+            : {}),
+          prevHmac,
+        };
+        const hmac = computeEntryHmac(this.key, prevHmac, body);
+        const entry: AuditEntry = { ...body, hmac };
+        fs.appendFileSync(this.logPath, `${JSON.stringify(entry)}\n`, {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+        return entry;
       });
-      return entry;
     } catch (err) {
       if (this.failClosed) {
         throw new Error(

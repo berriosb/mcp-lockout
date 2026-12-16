@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { canonicalJson, sha256Hex } from "../utils/canonical.js";
+import { withFileLock, writeFileAtomic } from "../utils/file-lock.js";
 import { redactValue } from "../security/redactor.js";
 
 export type PlanStatus = "pending" | "approved" | "consumed" | "rejected";
@@ -75,11 +76,7 @@ export class PlanStore {
   }
 
   private save(data: PlansFile): void {
-    fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(this.filePath, `${JSON.stringify(data, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    writeFileAtomic(this.filePath, `${JSON.stringify(data, null, 2)}\n`, 0o600);
   }
 
   private isExpired(plan: LockoutPlan, nowMs = Date.now()): boolean {
@@ -93,24 +90,26 @@ export class PlanStore {
     risk: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
     summary: string;
   }): LockoutPlan {
-    const data = this.load();
-    const planHash = computePlanHash(input.server, input.tool, input.args);
-    const now = Date.now();
-    const plan: LockoutPlan = {
-      planHash,
-      shortHash: planHash.slice(0, 12),
-      server: input.server,
-      tool: input.tool,
-      argsRedacted: redactValue(stripMetaArgs(input.args), this.extraRedactKeys),
-      risk: input.risk,
-      summary: input.summary,
-      status: "pending",
-      createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + this.ttlSeconds * 1000).toISOString(),
-    };
-    data.plans[planHash] = plan;
-    this.save(data);
-    return plan;
+    return withFileLock(this.filePath, () => {
+      const data = this.load();
+      const planHash = computePlanHash(input.server, input.tool, input.args);
+      const now = Date.now();
+      const plan: LockoutPlan = {
+        planHash,
+        shortHash: planHash.slice(0, 12),
+        server: input.server,
+        tool: input.tool,
+        argsRedacted: redactValue(stripMetaArgs(input.args), this.extraRedactKeys),
+        risk: input.risk,
+        summary: input.summary,
+        status: "pending",
+        createdAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + this.ttlSeconds * 1000).toISOString(),
+      };
+      data.plans[planHash] = plan;
+      this.save(data);
+      return plan;
+    });
   }
 
   findByPrefix(prefix: string): LockoutPlan | null {
@@ -125,52 +124,55 @@ export class PlanStore {
   }
 
   approve(prefix: string, actor: string): { ok: boolean; plan?: LockoutPlan; reason?: string } {
-    const data = this.load();
-    const clean = prefix.trim().toLowerCase();
-    const matches = Object.values(data.plans).filter((p) =>
-      p.planHash.toLowerCase().startsWith(clean),
-    );
-    if (matches.length === 0) {
-      return { ok: false, reason: `No plan found matching "${prefix}".` };
-    }
-    if (matches.length > 1) {
-      return { ok: false, reason: `Ambiguous prefix "${prefix}" (${matches.length} matches). Provide more characters.` };
-    }
-    const plan = matches[0]!;
-    if (plan.status === "consumed") {
-      return { ok: false, reason: `Plan ${plan.shortHash} was already consumed.` };
-    }
-    if (plan.status === "rejected") {
-      return { ok: false, reason: `Plan ${plan.shortHash} was rejected.` };
-    }
-    if (this.isExpired(plan)) {
-      return { ok: false, reason: `Plan ${plan.shortHash} has expired.` };
-    }
-    plan.status = "approved";
-    plan.approvedAt = new Date().toISOString();
-    plan.approvedBy = actor;
-    // Extend TTL from approval moment so the operator has time to tell the agent to retry
-    plan.expiresAt = new Date(Date.now() + this.ttlSeconds * 1000).toISOString();
-    data.plans[plan.planHash] = plan;
-    this.save(data);
-    return { ok: true, plan };
+    return withFileLock(this.filePath, () => {
+      const data = this.load();
+      const clean = prefix.trim().toLowerCase();
+      const matches = Object.values(data.plans).filter((p) =>
+        p.planHash.toLowerCase().startsWith(clean),
+      );
+      if (matches.length === 0) {
+        return { ok: false, reason: `No plan found matching "${prefix}".` };
+      }
+      if (matches.length > 1) {
+        return { ok: false, reason: `Ambiguous prefix "${prefix}" (${matches.length} matches). Provide more characters.` };
+      }
+      const plan = matches[0]!;
+      if (plan.status === "consumed") {
+        return { ok: false, reason: `Plan ${plan.shortHash} was already consumed.` };
+      }
+      if (plan.status === "rejected") {
+        return { ok: false, reason: `Plan ${plan.shortHash} was rejected.` };
+      }
+      if (this.isExpired(plan)) {
+        return { ok: false, reason: `Plan ${plan.shortHash} has expired.` };
+      }
+      plan.status = "approved";
+      plan.approvedAt = new Date().toISOString();
+      plan.approvedBy = actor;
+      plan.expiresAt = new Date(Date.now() + this.ttlSeconds * 1000).toISOString();
+      data.plans[plan.planHash] = plan;
+      this.save(data);
+      return { ok: true, plan };
+    });
   }
 
   reject(prefix: string): { ok: boolean; plan?: LockoutPlan; reason?: string } {
-    const data = this.load();
-    const clean = prefix.trim().toLowerCase();
-    const matches = Object.values(data.plans).filter((p) =>
-      p.planHash.toLowerCase().startsWith(clean),
-    );
-    if (matches.length !== 1) {
-      return { ok: false, reason: `Expected 1 plan for "${prefix}", found ${matches.length}.` };
-    }
-    const plan = matches[0]!;
-    plan.status = "rejected";
-    plan.rejectedAt = new Date().toISOString();
-    data.plans[plan.planHash] = plan;
-    this.save(data);
-    return { ok: true, plan };
+    return withFileLock(this.filePath, () => {
+      const data = this.load();
+      const clean = prefix.trim().toLowerCase();
+      const matches = Object.values(data.plans).filter((p) =>
+        p.planHash.toLowerCase().startsWith(clean),
+      );
+      if (matches.length !== 1) {
+        return { ok: false, reason: `Expected 1 plan for "${prefix}", found ${matches.length}.` };
+      }
+      const plan = matches[0]!;
+      plan.status = "rejected";
+      plan.rejectedAt = new Date().toISOString();
+      data.plans[plan.planHash] = plan;
+      this.save(data);
+      return { ok: true, plan };
+    });
   }
 
   /**
@@ -188,49 +190,50 @@ export class PlanStore {
     plan?: LockoutPlan;
     reason?: string;
   } {
-    const expectedHash = computePlanHash(server, tool, args);
-    const providedHash =
-      typeof args[LOCKOUT_HASH_ARG] === "string"
-        ? args[LOCKOUT_HASH_ARG].trim().toLowerCase()
-        : undefined;
+    return withFileLock(this.filePath, () => {
+      const expectedHash = computePlanHash(server, tool, args);
+      const providedHash =
+        typeof args[LOCKOUT_HASH_ARG] === "string"
+          ? args[LOCKOUT_HASH_ARG].trim().toLowerCase()
+          : undefined;
 
-    if (providedHash && !expectedHash.startsWith(providedHash)) {
-      return {
-        approved: false,
-        tampered: true,
-        reason: `Provided _lockout_plan_hash (${providedHash}) does not match actual payload hash (${expectedHash.slice(0, 12)}). Parameters changed after preflight.`,
-      };
-    }
+      if (providedHash && !expectedHash.startsWith(providedHash)) {
+        return {
+          approved: false,
+          tampered: true,
+          reason: `Provided _lockout_plan_hash (${providedHash}) does not match actual payload hash (${expectedHash.slice(0, 12)}). Parameters changed after preflight.`,
+        };
+      }
 
-    const data = this.load();
-    const plan = data.plans[expectedHash];
-    if (!plan) {
-      return { approved: false };
-    }
-    if (plan.status !== "approved") {
-      return {
-        approved: false,
-        plan,
-        reason:
-          plan.status === "consumed"
-            ? `Plan ${plan.shortHash} was already executed (single-use lockout tag).`
-            : `Plan ${plan.shortHash} is currently "${plan.status}", not approved.`,
-      };
-    }
-    if (this.isExpired(plan)) {
-      return {
-        approved: false,
-        plan,
-        reason: `Approval for plan ${plan.shortHash} expired at ${plan.expiresAt}.`,
-      };
-    }
+      const data = this.load();
+      const plan = data.plans[expectedHash];
+      if (!plan) {
+        return { approved: false };
+      }
+      if (plan.status !== "approved") {
+        return {
+          approved: false,
+          plan,
+          reason:
+            plan.status === "consumed"
+              ? `Plan ${plan.shortHash} was already executed (single-use lockout tag).`
+              : `Plan ${plan.shortHash} is currently "${plan.status}", not approved.`,
+        };
+      }
+      if (this.isExpired(plan)) {
+        return {
+          approved: false,
+          plan,
+          reason: `Approval for plan ${plan.shortHash} expired at ${plan.expiresAt}.`,
+        };
+      }
 
-    // Consume single-use approval atomically before returning
-    plan.status = "consumed";
-    plan.consumedAt = new Date().toISOString();
-    data.plans[expectedHash] = plan;
-    this.save(data);
-    return { approved: true, plan };
+      plan.status = "consumed";
+      plan.consumedAt = new Date().toISOString();
+      data.plans[expectedHash] = plan;
+      this.save(data);
+      return { approved: true, plan };
+    });
   }
 
   list(statuses?: readonly PlanStatus[]): LockoutPlan[] {

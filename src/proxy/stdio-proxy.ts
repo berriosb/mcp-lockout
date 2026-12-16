@@ -8,9 +8,10 @@ import {
   type McpToolDefinition,
 } from "../policy/evaluator.js";
 import { PlanStore, stripMetaArgs } from "../policy/plan-gate.js";
-import { HmacAuditLog } from "../audit/hmac-log.js";
+import { HmacAuditLog, type AuditStatus } from "../audit/hmac-log.js";
 import { inspectPathArgs } from "../security/paths.js";
 import { findSecretArgKeys, redactString, redactValue } from "../security/redactor.js";
+import { SchemaPinStore } from "../security/pinning.js";
 import {
   buildUniversalPlanPreview,
   detectNativeDryRunParam,
@@ -54,6 +55,7 @@ export class StdioLockoutProxy {
   private readonly policy: ResolvedRuntimePolicy;
   private readonly audit: HmacAuditLog;
   private readonly plans: PlanStore;
+  private readonly pins: SchemaPinStore;
   private readonly upstreamCommand: string;
   private readonly upstreamArgs: string[];
   private readonly upstreamEnv: Record<string, string>;
@@ -64,6 +66,8 @@ export class StdioLockoutProxy {
   private child: ChildProcessWithoutNullStreams | null = null;
   private clientLabel = "unknown-client";
   private toolCatalog = new Map<string, McpToolDefinition>();
+  private quarantinedTools = new Map<string, string>();
+  private catalogLoaded = false;
   private internalIdCounter = 1;
   private pendingInternal = new Map<string, PendingUpstreamCall>();
   private clientInterceptedIds = new Map<string, { method: string; originalId: string | number | null }>();
@@ -89,6 +93,7 @@ export class StdioLockoutProxy {
       ttlSeconds: this.policy.config.planTtlSeconds,
       extraRedactKeys: this.policy.config.redactKeys,
     });
+    this.pins = new SchemaPinStore(this.policy.stateDir);
   }
 
   start(): Promise<number> {
@@ -174,6 +179,41 @@ export class StdioLockoutProxy {
     });
   }
 
+  private recordAuditSafe(
+    id: string | number | null,
+    input: {
+      tool: string;
+      effect: "read" | "mutate" | "governance";
+      status: AuditStatus;
+      planHash?: string;
+      reason?: string;
+      args?: unknown;
+    },
+  ): boolean {
+    try {
+      this.audit.record({
+        client: this.clientLabel,
+        server: this.policy.serverName,
+        ...input,
+      });
+      return true;
+    } catch (err) {
+      this.buildToolResult(
+        id,
+        {
+          lockout: "LOCKOUT_AUDIT_FAILURE",
+          tool: input.tool,
+          message:
+            err instanceof Error
+              ? err.message
+              : "Fail-closed audit log write failed; operation aborted.",
+        },
+        true,
+      );
+      return false;
+    }
+  }
+
   private handleUpstreamLine(line: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -207,10 +247,55 @@ export class StdioLockoutProxy {
 
   private filterAndRegisterTools(tools: McpToolDefinition[]): McpToolDefinition[] {
     this.toolCatalog.clear();
+    this.quarantinedTools.clear();
+    this.catalogLoaded = true;
+
+    const pinResult = this.pins.verifyAndPin(this.policy.serverName, tools, {
+      pinSchemas: this.policy.server.pinSchemas,
+      blockPoisonedDescriptions: this.policy.server.blockPoisonedDescriptions,
+    });
+
+    for (const d of pinResult.drifted) {
+      const reason = `Schema drift / rug-pull detected for "${d.tool}" (pinned ${d.expectedHash.slice(0, 12)} != actual ${d.actualHash.slice(0, 12)}). Run \`mcp-lockout pin reset ${this.policy.serverName}\` after inspecting upstream.`;
+      this.quarantinedTools.set(d.tool, reason);
+      try {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: d.tool,
+          effect: "governance",
+          status: "blocked_rug_pull",
+          reason,
+        });
+      } catch {
+        // Non-fatal during list; enforced fail-closed on tools/call
+      }
+    }
+
+    for (const p of pinResult.poisoned) {
+      const reason = `Tool poisoning pattern "${p.matchedPattern}" detected in description of "${p.tool}".`;
+      this.quarantinedTools.set(p.tool, reason);
+      try {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: p.tool,
+          effect: "governance",
+          status: "blocked_rug_pull",
+          reason,
+        });
+      } catch {
+        // Non-fatal during list; enforced fail-closed on tools/call
+      }
+    }
+
     const visible: McpToolDefinition[] = [];
 
     for (const t of tools) {
       this.toolCatalog.set(t.name, t);
+      if (this.quarantinedTools.has(t.name)) {
+        continue;
+      }
       if (!isToolAllowedByList(t.name, this.policy.server)) {
         continue;
       }
@@ -218,7 +303,6 @@ export class StdioLockoutProxy {
       if (effect === "blocked") continue;
 
       if (this.policy.effectiveMode === "readonly" && effect === "mutate") {
-        // Keep visible with explicit [LOCKED: readonly] marker or hide? Keeping hidden saves tokens & avoids futile calls
         continue;
       }
 
@@ -236,13 +320,24 @@ export class StdioLockoutProxy {
       visible.push({
         name: HEALTH_TOOL_NAME,
         description:
-          "Read-only security posture report for mcp-lockout (effective mode, workspace boundary, pending plans, HMAC audit chain integrity).",
+          "Read-only security posture report for mcp-lockout (effective mode, workspace boundary, schema pins, pending plans, HMAC audit chain integrity).",
         inputSchema: { type: "object", properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false },
       });
     }
 
     return visible;
+  }
+
+  private async ensureCatalogLoaded(): Promise<void> {
+    if (this.catalogLoaded) return;
+    try {
+      const res = await this.callUpstreamInternal("tools/list");
+      const tools = (res.result as { tools?: McpToolDefinition[] } | undefined)?.tools ?? [];
+      this.filterAndRegisterTools(tools);
+    } catch {
+      // Fail-closed: unknown tools will be classified as mutate
+    }
   }
 
   private async handleClientLine(line: string): Promise<void> {
@@ -317,6 +412,7 @@ export class StdioLockoutProxy {
       const auditStatus = this.audit.verify();
       const pendingCount = this.plans.list(["pending"]).length;
       const approvedCount = this.plans.list(["approved"]).length;
+      const serverPins = this.pins.listPins()[this.policy.serverName] ?? {};
       this.buildToolResult(id, {
         status: "ok",
         server: this.policy.serverName,
@@ -326,10 +422,42 @@ export class StdioLockoutProxy {
         auditFailClosed: this.policy.config.audit.failClosed,
         auditChainValid: auditStatus.valid,
         auditEntries: auditStatus.entries,
+        pinnedTools: Object.keys(serverPins).length,
+        quarantinedTools: Array.from(this.quarantinedTools.keys()),
         pendingPlans: pendingCount,
         approvedPlans: approvedCount,
         simulators: this.policy.server.simulators,
       });
+      return;
+    }
+
+    // Lazy-load upstream tool definitions if client skipped tools/list
+    await this.ensureCatalogLoaded();
+
+    // 0. Quarantined by rug-pull / tool-poisoning guard
+    if (this.quarantinedTools.has(toolName)) {
+      const reason = this.quarantinedTools.get(toolName)!;
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_rug_pull",
+          reason,
+          args,
+        })
+      ) {
+        return;
+      }
+      this.buildToolResult(
+        id,
+        {
+          lockout: "BLOCKED_RUG_PULL",
+          server: this.policy.serverName,
+          tool: toolName,
+          message: reason,
+        },
+        true,
+      );
       return;
     }
 
@@ -338,15 +466,17 @@ export class StdioLockoutProxy {
 
     // 1. Blocked by allow/deny/blocked policy
     if (classification === "blocked") {
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: "blocked_policy",
-        reason: "Tool is denied or not allowlisted by mcp-lockout policy.",
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_policy",
+          reason: "Tool is denied or not allowlisted by mcp-lockout policy.",
+          args,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -364,15 +494,17 @@ export class StdioLockoutProxy {
     if (this.policy.server.blockSecretArgs) {
       const secretKeys = findSecretArgKeys(args, this.policy.config.redactKeys);
       if (secretKeys.length > 0) {
-        this.audit.record({
-          client: this.clientLabel,
-          server: this.policy.serverName,
-          tool: toolName,
-          effect: classification,
-          status: "blocked_secret",
-          reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`,
-          args,
-        });
+        if (
+          !this.recordAuditSafe(id, {
+            tool: toolName,
+            effect: classification,
+            status: "blocked_secret",
+            reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`,
+            args,
+          })
+        ) {
+          return;
+        }
         this.buildToolResult(
           id,
           {
@@ -392,15 +524,17 @@ export class StdioLockoutProxy {
     const pathCheck = inspectPathArgs(args, this.policy.server.pathArgs, this.policy.workspaceRoot);
     if (pathCheck.violations.length > 0) {
       const first = pathCheck.violations[0]!;
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: classification,
-        status: "blocked_path",
-        reason: first.reason,
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: classification,
+          status: "blocked_path",
+          reason: first.reason,
+          args,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -422,14 +556,16 @@ export class StdioLockoutProxy {
           name: toolName,
           arguments: stripMetaArgs(args),
         });
-        this.audit.record({
-          client: this.clientLabel,
-          server: this.policy.serverName,
-          tool: toolName,
-          effect: "read",
-          status: res.error ? "upstream_error" : "allowed_read",
-          args,
-        });
+        if (
+          !this.recordAuditSafe(id, {
+            tool: toolName,
+            effect: "read",
+            status: res.error ? "upstream_error" : "allowed_read",
+            args,
+          })
+        ) {
+          return;
+        }
         this.forwardSanitizedResponse(id, res);
       } catch (err) {
         this.buildToolResult(
@@ -446,17 +582,19 @@ export class StdioLockoutProxy {
 
     // 5. Mutating tool under deployment or server READONLY mode
     if (this.policy.effectiveMode === "readonly") {
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: "blocked_readonly",
-        reason: this.policy.deploymentReadonly
-          ? "Deployment-level MCP_LOCKOUT_READONLY / --readonly is active."
-          : `Server "${this.policy.serverName}" is configured in readonly mode.`,
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_readonly",
+          reason: this.policy.deploymentReadonly
+            ? "Deployment-level MCP_LOCKOUT_READONLY / --readonly is active."
+            : `Server "${this.policy.serverName}" is configured in readonly mode.`,
+          args,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -474,15 +612,17 @@ export class StdioLockoutProxy {
     // 6. Blast-radius array cap
     const blast = checkBlastRadius(args, this.policy.server.blastRadius.maxArrayItems);
     if (blast.exceeded) {
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: "blocked_blast_radius",
-        reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`,
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_blast_radius",
+          reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`,
+          args,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -500,34 +640,63 @@ export class StdioLockoutProxy {
 
     // 7. Permissive mode -> forward directly with audit
     if (this.policy.effectiveMode === "permissive") {
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "permissive_execute",
+          args,
+        })
+      ) {
+        return;
+      }
       const res = await this.callUpstreamInternal("tools/call", {
         name: toolName,
         arguments: stripMetaArgs(args),
       });
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: res.error ? "upstream_error" : "permissive_execute",
-        args,
-      });
       this.forwardSanitizedResponse(id, res);
+      return;
+    }
+
+    // 7b. Explicit native dry-run call (`dry_run: true`) passes straight through as simulation without creating a stale pending lock
+    const cleanArgs = stripMetaArgs(args);
+    const nativeDryRunParam = this.policy.server.simulators.schemaDryRun
+      ? detectNativeDryRunParam(toolDef)
+      : null;
+    if (nativeDryRunParam && cleanArgs[nativeDryRunParam] === true) {
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "read",
+          status: "dry_run_native",
+          reason: `Caller requested explicit native ${nativeDryRunParam}=true dry-run.`,
+          args: cleanArgs,
+        })
+      ) {
+        return;
+      }
+      const dryRes = await this.callUpstreamInternal("tools/call", {
+        name: toolName,
+        arguments: cleanArgs,
+      });
+      this.forwardSanitizedResponse(id, dryRes);
       return;
     }
 
     // 8. LOCKOUT mode: check if an exact single-use human approval exists
     const approval = this.plans.tryConsumeApproval(this.policy.serverName, toolName, args);
     if (approval.tampered) {
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: "blocked_tamper",
-        reason: approval.reason,
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_tamper",
+          reason: approval.reason,
+          args,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -541,65 +710,58 @@ export class StdioLockoutProxy {
     }
 
     if (approval.approved && approval.plan) {
-      // Write fail-closed audit BEFORE executing mutation or abort if audit fails
-      this.audit.record({
-        client: this.clientLabel,
-        server: this.policy.serverName,
-        tool: toolName,
-        effect: "mutate",
-        status: "approved_execute",
-        planHash: approval.plan.planHash,
-        reason: `Released by ${approval.plan.approvedBy ?? "operator"}`,
-        args,
-      });
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "approved_execute",
+          planHash: approval.plan.planHash,
+          reason: `Released by ${approval.plan.approvedBy ?? "operator"}`,
+          args,
+        })
+      ) {
+        return;
+      }
       const res = await this.callUpstreamInternal("tools/call", {
         name: toolName,
-        arguments: stripMetaArgs(args),
+        arguments: cleanArgs,
       });
       this.forwardSanitizedResponse(id, res);
       return;
     }
 
     // 9. No human approval yet -> run 3-level Preflight Simulation and LOCK OUT mutation
-    const cleanArgs = stripMetaArgs(args);
     const argsRedacted = redactValue(cleanArgs, this.policy.config.redactKeys);
     let sim: PreflightSimulation | null = null;
     let nativeDryRunOutput: unknown = undefined;
 
-    // Level 3a: Filesystem Diff Simulator
     if (this.policy.server.simulators.fsDiff) {
       sim = trySimulateFsDiff(toolName, cleanArgs, this.policy.workspaceRoot);
     }
 
-    // Level 3b: SQL Mutation Hazard & Rollback Preview
     if (!sim && this.policy.server.simulators.sqlPreview) {
       sim = trySimulateSqlPreview(toolName, cleanArgs);
     }
 
-    // Level 2: Native upstream dry_run flag injection
-    if (!sim && this.policy.server.simulators.schemaDryRun) {
-      const dryRunParam = detectNativeDryRunParam(toolDef);
-      if (dryRunParam) {
-        const dryArgs = { ...cleanArgs, [dryRunParam]: true };
-        const dryRes = await this.callUpstreamInternal("tools/call", {
-          name: toolName,
-          arguments: dryArgs,
-        });
-        nativeDryRunOutput = dryRes.result ?? dryRes.error;
-        sim = {
-          level: 2,
-          adapter: "schema-dryrun",
-          risk: toolDef?.annotations?.destructiveHint ? "HIGH" : "MEDIUM",
-          summary: `Forced native "${dryRunParam}=true" dry-run on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
-          details: {
-            injectedParam: dryRunParam,
-            nativeDryRunResult: nativeDryRunOutput,
-          },
-        };
-      }
+    if (!sim && nativeDryRunParam) {
+      const dryArgs = { ...cleanArgs, [nativeDryRunParam]: true };
+      const dryRes = await this.callUpstreamInternal("tools/call", {
+        name: toolName,
+        arguments: dryArgs,
+      });
+      nativeDryRunOutput = dryRes.result ?? dryRes.error;
+      sim = {
+        level: 2,
+        adapter: "schema-dryrun",
+        risk: toolDef?.annotations?.destructiveHint ? "HIGH" : "MEDIUM",
+        summary: `Forced native "${nativeDryRunParam}=true" dry-run on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
+        details: {
+          injectedParam: nativeDryRunParam,
+          nativeDryRunResult: nativeDryRunOutput,
+        },
+      };
     }
 
-    // Level 1: Universal Plan Preview fallback
     if (!sim) {
       sim = buildUniversalPlanPreview(this.policy.serverName, toolName, argsRedacted, toolDef);
     }
@@ -612,16 +774,18 @@ export class StdioLockoutProxy {
       summary: sim.summary,
     });
 
-    this.audit.record({
-      client: this.clientLabel,
-      server: this.policy.serverName,
-      tool: toolName,
-      effect: "mutate",
-      status: sim.adapter === "schema-dryrun" ? "dry_run_native" : "preflight_locked",
-      planHash: plan.planHash,
-      reason: sim.summary,
-      args: cleanArgs,
-    });
+    if (
+      !this.recordAuditSafe(id, {
+        tool: toolName,
+        effect: "mutate",
+        status: sim.adapter === "schema-dryrun" ? "dry_run_native" : "preflight_locked",
+        planHash: plan.planHash,
+        reason: sim.summary,
+        args: cleanArgs,
+      })
+    ) {
+      return;
+    }
 
     this.buildToolResult(
       id,

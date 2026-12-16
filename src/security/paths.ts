@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export interface PathCheckResult {
   allowed: boolean;
@@ -57,6 +58,25 @@ function realResolve(candidate: string): string {
   return path.resolve(realBase, ...tail);
 }
 
+const SENSITIVE_VALUE_PATTERNS: readonly RegExp[] = [
+  /(?:^|[\s"'=])\/etc\/(?:passwd|shadow|sudoers|ssh\/)/i,
+  /(?:^|[\s"'=])~\/\.ssh\//i,
+  /(?:^|[\s"'=])~\/\.aws\/credentials/i,
+  /file:\/\/\/etc\//i,
+];
+
+function normalizeRawPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed.replace(/^file:\/\//i, "");
+    }
+  }
+  return trimmed;
+}
+
 export function checkSafePath(rawPath: string, workspaceRoot: string): PathCheckResult {
   if (!rawPath || typeof rawPath !== "string") {
     return { allowed: true, resolvedPath: "" };
@@ -65,9 +85,15 @@ export function checkSafePath(rawPath: string, workspaceRoot: string): PathCheck
     return { allowed: false, resolvedPath: rawPath, reason: "Null byte in path is forbidden." };
   }
 
-  const expanded = rawPath.startsWith("~/")
-    ? path.join(os.homedir(), rawPath.slice(2))
-    : rawPath;
+  const normalized = normalizeRawPath(rawPath);
+  // Ignore non-file URLs (https://, postgres://, etc.) when inspected via `uri`
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(normalized)) {
+    return { allowed: true, resolvedPath: normalized };
+  }
+
+  const expanded = normalized.startsWith("~/")
+    ? path.join(os.homedir(), normalized.slice(2))
+    : normalized;
 
   const candidate = path.isAbsolute(expanded)
     ? expanded
@@ -118,10 +144,18 @@ export function inspectPathArgs(
   const walk = (obj: Record<string, unknown>, prefix = ""): void => {
     for (const [k, v] of Object.entries(obj)) {
       const full = prefix ? `${prefix}.${k}` : k;
-      if (typeof v === "string" && lowerNames.has(k.toLowerCase())) {
-        const res = checkSafePath(v, workspaceRoot);
-        if (!res.allowed) {
-          violations.push({ arg: full, value: v, reason: res.reason ?? "Blocked path" });
+      if (typeof v === "string") {
+        if (lowerNames.has(k.toLowerCase()) || /^file:\/\//i.test(v.trim())) {
+          const res = checkSafePath(v, workspaceRoot);
+          if (!res.allowed) {
+            violations.push({ arg: full, value: v, reason: res.reason ?? "Blocked path" });
+          }
+        } else if (SENSITIVE_VALUE_PATTERNS.some((re) => re.test(v))) {
+          violations.push({
+            arg: full,
+            value: v,
+            reason: "Sensitive system or credential file path reference blocked.",
+          });
         }
       } else if (Array.isArray(v) && lowerNames.has(k.toLowerCase())) {
         for (const item of v) {

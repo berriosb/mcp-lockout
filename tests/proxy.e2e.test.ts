@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { defaultConfig, resolveRuntimePolicy } from "../src/policy/schema.js";
+import { defaultConfig, resolveRuntimePolicy, ServerPolicySchema } from "../src/policy/schema.js";
 import { StdioLockoutProxy } from "../src/proxy/stdio-proxy.js";
 import { PlanStore } from "../src/policy/plan-gate.js";
 import { resolveOrCreateHmacKey, verifyAuditLog } from "../src/audit/hmac-log.js";
@@ -77,19 +77,13 @@ describe("StdioLockoutProxy End-to-End", () => {
     cfg.workspaceRoot = workspace;
     cfg.stateDir = path.join(workspace, ".mcp-lockout");
     cfg.audit.path = path.join(workspace, ".mcp-lockout", "audit.jsonl");
-    cfg.servers.demo = {
-      args: [],
-      env: {},
-      allowTools: [],
+    cfg.servers.demo = ServerPolicySchema.parse({
       denyTools: ["secret_nuke_*"],
-      readOnlyTools: [],
-      mutatingTools: [],
-      blockedTools: [],
       pathArgs: ["path"],
       blockSecretArgs: true,
       simulators: { schemaDryRun: true, fsDiff: true, sqlPreview: true },
       blastRadius: { maxArrayItems: 3 },
-    };
+    });
 
     const policy = resolveRuntimePolicy(cfg, "demo", { cwd: workspace });
     const client = new TestRpcClient(policy, mutationLog);

@@ -174,7 +174,100 @@ export function trySimulateFsDiff(
 }
 
 /**
- * Level 3b: SQL Mutation Hazard & Safe Rollback Preview Simulator.
+ * Strip `-- line` and `/* block *\/` SQL comments while preserving string literals.
+ */
+function stripSqlComments(sql: string): string {
+  let out = "";
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+
+  while (i < sql.length) {
+    const ch = sql[i]!;
+    const next = sql[i + 1];
+
+    if (inSingle) {
+      out += ch;
+      if (ch === "'" && next === "'") {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === "'") inSingle = false;
+      i += 1;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') inDouble = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      out += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i += 2;
+      out += " ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Split semicolon-delimited SQL statements while respecting single/double quotes.
+ */
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  let inDouble = false;
+
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      cur += ch;
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      cur += ch;
+    } else if (ch === ";" && !inSingle && !inDouble) {
+      if (cur.trim()) statements.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) statements.push(cur.trim());
+  return statements;
+}
+
+const MUTATING_SQL_HEAD = /^(DELETE|UPDATE|INSERT|DROP|TRUNCATE|ALTER|GRANT|REVOKE|MERGE|CREATE|REPLACE|CALL|EXEC|EXECUTE)\b/i;
+const WRITABLE_CTE_RE = /^WITH\b[\s\S]*\b(DELETE\s+FROM|UPDATE\s+\S+\s+SET|INSERT\s+INTO)\b/i;
+const READONLY_SQL_HEAD = /^(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|PRAGMA|WITH)\b/i;
+
+/**
+ * Level 3b: Hardened SQL Mutation Hazard & Safe Rollback Preview Simulator.
+ * Defeats leading comments, stacked queries (`SELECT 1; DROP TABLE ...`), and writable CTEs.
  */
 export function trySimulateSqlPreview(
   toolName: string,
@@ -187,60 +280,82 @@ export function trySimulateSqlPreview(
     null;
 
   if (!sql) return null;
-  const trimmed = sql.trim();
-  const normalized = trimmed.replace(/\s+/g, " ");
-  const upper = normalized.toUpperCase();
+  const cleaned = stripSqlComments(sql);
+  const statements = splitSqlStatements(cleaned);
+  if (statements.length === 0) return null;
 
-  // Read-only SELECT/EXPLAIN/SHOW/WITH ... SELECT
-  if (/^(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|PRAGMA)\b/.test(upper)) {
-    return null;
-  }
-
-  const stmtMatch = upper.match(
-    /^(DELETE|UPDATE|INSERT|DROP|TRUNCATE|ALTER|GRANT|REVOKE|MERGE|CREATE)\b/,
+  const mutatingStatements = statements.filter(
+    (s) => MUTATING_SQL_HEAD.test(s) || WRITABLE_CTE_RE.test(s),
   );
-  if (!stmtMatch && !/(sql|query|postgres|mysql|sqlite|db)/.test(toolName.toLowerCase())) {
+
+  // Pure single read-only statement (no stacked queries, no writable CTEs)
+  if (
+    mutatingStatements.length === 0 &&
+    statements.length === 1 &&
+    READONLY_SQL_HEAD.test(statements[0]!)
+  ) {
     return null;
   }
 
-  const statementType = stmtMatch?.[1] ?? "UNKNOWN_SQL";
+  if (
+    mutatingStatements.length === 0 &&
+    !/(sql|query|postgres|mysql|sqlite|db)/.test(toolName.toLowerCase())
+  ) {
+    return null;
+  }
+
+  const primary = (mutatingStatements[0] ?? statements[0]!).replace(/\s+/g, " ");
+  const isWritableCte = WRITABLE_CTE_RE.test(primary);
+  const headMatch = primary.match(MUTATING_SQL_HEAD);
+  const cteVerb = isWritableCte
+    ? primary.match(/\b(DELETE|UPDATE|INSERT)\b/i)?.[1]?.toUpperCase()
+    : undefined;
+  const statementType = headMatch?.[1]?.toUpperCase() ?? (cteVerb ? `CTE_${cteVerb}` : "UNKNOWN_SQL");
+
   const hazards: string[] = [];
   let risk: RiskLevel = "MEDIUM";
 
-  const hasWhere = /\bWHERE\b/i.test(normalized);
-  const hasLimit = /\bLIMIT\b/i.test(normalized);
+  const hasWhere = /\bWHERE\b/i.test(primary);
+  const hasLimit = /\bLIMIT\b/i.test(primary);
 
+  if (statements.length > 1) {
+    risk = "CRITICAL";
+    hazards.push(
+      `Multi-statement SQL batch detected (${statements.length} statements; potential SQL injection or stacked mutation).`,
+    );
+  }
+  if (isWritableCte) {
+    risk = "HIGH";
+    hazards.push("Data-modifying CTE (WITH ... INSERT/UPDATE/DELETE) mutates rows inside a SELECT wrapper.");
+  }
   if (statementType === "DROP" || statementType === "TRUNCATE") {
     risk = "CRITICAL";
     hazards.push(`Destructive DDL/table wipe statement (${statementType}) cannot be undone without backups.`);
-  } else if ((statementType === "DELETE" || statementType === "UPDATE") && !hasWhere) {
+  } else if ((statementType === "DELETE" || statementType === "UPDATE" || statementType === "CTE_DELETE" || statementType === "CTE_UPDATE") && !hasWhere) {
     risk = "CRITICAL";
     hazards.push(`${statementType} without a WHERE clause will mutate EVERY row in the target table!`);
   } else if (statementType === "DELETE" || statementType === "ALTER" || statementType === "GRANT" || statementType === "REVOKE") {
-    risk = "HIGH";
+    if (risk !== "CRITICAL") risk = "HIGH";
   }
 
-  if (/\bWHERE\s+1\s*=\s*1\b/i.test(normalized) || /\bWHERE\s+TRUE\b/i.test(normalized)) {
+  if (/\bWHERE\s+1\s*=\s*1\b/i.test(primary) || /\bWHERE\s+TRUE\b/i.test(primary)) {
     risk = "CRITICAL";
     hazards.push("Tautological WHERE clause (1=1 / TRUE) matches ALL rows.");
   }
-  if (/;\s*(DROP|DELETE|UPDATE|ALTER|TRUNCATE)\b/i.test(normalized)) {
-    risk = "CRITICAL";
-    hazards.push("Multi-statement SQL batch detected (potential SQL injection or stacked mutation).");
-  }
 
-  const tableMatch = normalized.match(
+  const tableMatch = primary.match(
     /(?:DELETE\s+FROM|UPDATE|INSERT\s+INTO|TRUNCATE(?:\s+TABLE)?|DROP\s+TABLE(?:\s+IF\s+EXISTS)?|ALTER\s+TABLE)\s+["`]?([A-Za-z0-9_.-]+)["`]?/i,
   );
   const targetTable = tableMatch?.[1] ?? "unknown";
 
-  const whereClauseMatch = normalized.match(/\bWHERE\b([\s\S]+?)(?:;|$)/i);
+  const whereClauseMatch = primary.match(/\bWHERE\b([\s\S]+?)(?:;|$)/i);
   const countPreviewSql =
-    targetTable !== "unknown" && (statementType === "DELETE" || statementType === "UPDATE")
+    targetTable !== "unknown" &&
+    (statementType === "DELETE" || statementType === "UPDATE" || statementType === "CTE_DELETE" || statementType === "CTE_UPDATE")
       ? `SELECT COUNT(*) AS affected_rows FROM ${targetTable}${whereClauseMatch ? ` WHERE${whereClauseMatch[1]}` : ""};`
       : null;
 
-  const safeTransactionPreview = `BEGIN;\n${trimmed.replace(/;$/, "")};\nROLLBACK; -- simulated only, zero committed changes`;
+  const safeTransactionPreview = `BEGIN;\n${sql.trim().replace(/;$/, "")};\nROLLBACK; -- simulated only, zero committed changes`;
 
   return {
     level: 3,
@@ -251,6 +366,8 @@ export function trySimulateSqlPreview(
     }). Database untouched.`,
     details: {
       statementType,
+      statementCount: statements.length,
+      isWritableCte,
       targetTable,
       hasWhereClause: hasWhere,
       hasLimitClause: hasLimit,
