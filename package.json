@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "mcp-lockout": "./dist/cli.js"
+    "mcp-lockout": "dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -48,7 +48,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/berriosb/mcp-lockout.git"
+    "url": "git+https://github.com/berriosb/mcp-lockout.git"
   },
   "bugs": {
     "url": "https://github.com/berriosb/mcp-lockout/issues"
