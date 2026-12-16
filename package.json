@@ -2,6 +2,7 @@
   "name": "mcp-lockout",
   "version": "0.1.0",
   "description": "Universal Lockout/Tagout (LOTO) proxy & multi-agent MCP router: automatic preflight dry-runs, 2-phase human approval (plan_hash), path/secret boundaries, and HMAC audit trails.",
+  "author": "Bastián Berríos",
   "license": "MIT",
   "type": "module",
   "bin": {
@@ -15,16 +16,19 @@
     "README.md",
     "LICENSE"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(fs => fs.chmodSync('dist/cli.js', 0o755))\"",
     "dev": "tsx src/cli.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit",
-    "prepublishOnly": "pnpm run build && pnpm test"
+    "prepublishOnly": "pnpm run typecheck && pnpm run build && pnpm test"
   },
   "keywords": [
     "mcp",
@@ -45,6 +49,9 @@
   "repository": {
     "type": "git",
     "url": "https://github.com/berriosb/mcp-lockout.git"
+  },
+  "bugs": {
+    "url": "https://github.com/berriosb/mcp-lockout/issues"
   },
   "homepage": "https://github.com/berriosb/mcp-lockout#readme",
   "dependencies": {
