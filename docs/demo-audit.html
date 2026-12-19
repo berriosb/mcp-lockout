@@ -26,71 +26,118 @@
   .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
   .nowrap { white-space: nowrap; }
   .strong { font-weight: 600; }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
-  header { background: var(--masthead); color: #F4F3EC; padding: 18px 28px; border-bottom: 2px solid var(--accent); display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 12px; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+  header { background: var(--masthead); color: #F4F3EC; padding: 18px 28px; border-bottom: 2px solid var(--accent); display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 10px; }
   header h1 { margin: 0; font-size: 19px; letter-spacing: -0.01em; }
-  header .meta { font-size: 12px; color: #C5CFC9; }
-  main { max-width: 1320px; margin: 0 auto; padding: 24px 28px 48px; }
-  .verify-banner { padding: 12px 16px; border: 1.5px solid; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; font-weight: 600; }
+  header .meta { font-size: 12px; color: #C5CFC9; overflow-wrap: anywhere; }
+  main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 48px; }
+  .verify-banner { padding: 12px 16px; border: 1.5px solid; margin-bottom: 18px; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; }
   .verify-ok { border-color: var(--ok); color: var(--ok); background: var(--paper); }
   .verify-bad { border-color: var(--danger); color: var(--danger); background: #FBEFEF; }
-  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); border-top: 1.5px solid var(--ink); border-bottom: 1px solid var(--rule); margin-bottom: 24px; background: var(--paper); }
-  .kpi { padding: 14px 16px; border-right: 1px solid var(--rule); }
+  .verify-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; font-weight: 500; min-width: 0; }
+  .audit-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 380px; }
+  .key-badge { border: 1px solid currentColor; padding: 1px 7px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; }
+  .key-env { color: var(--ok); }
+  .key-file { color: var(--warn); }
+  .trunc-notice { background: #FBF4E6; border: 1px solid var(--warn); color: var(--warn); padding: 8px 12px; font-size: 12.5px; margin-bottom: 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); border-top: 1.5px solid var(--ink); border-bottom: 1px solid var(--rule); margin-bottom: 22px; background: var(--paper); }
+  .kpi { padding: 13px 14px; border-right: 1px solid var(--rule); min-width: 0; }
   .kpi:last-child { border-right: none; }
   .kpi .lbl { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
   .kpi .val { font-size: 24px; font-weight: 700; margin-top: 4px; }
   .kpi .val.danger { color: var(--danger); }
   .kpi .val.warn { color: var(--warn); }
   .kpi .val.ok { color: var(--ok); }
-  section { margin-bottom: 28px; }
-  h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 12px; padding-bottom: 6px; border-bottom: 1.5px solid var(--ink); }
-  .plan-row { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; padding: 10px 14px; background: var(--paper); border-bottom: 1px solid var(--rule); }
-  .plan-row > div { flex: 1 1 460px; min-width: 0; }
+  section { margin-bottom: 26px; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 0.05em; margin: 0 0 10px; padding-bottom: 6px; border-bottom: 1.5px solid var(--ink); }
+  .plan-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; background: var(--paper); border-bottom: 1px solid var(--rule); }
+  .plan-row > div { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
   .cmd { background: var(--recessed); padding: 4px 8px; font-size: 12px; border: 1px solid var(--rule); flex-shrink: 0; white-space: nowrap; }
-  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+  .toolbar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
   .filters { display: flex; gap: 6px; flex-wrap: wrap; }
   .fbtn { background: transparent; border: 1px solid var(--rule); color: var(--ink-2); padding: 5px 11px; font-size: 12.5px; cursor: pointer; font-weight: 600; }
+  .fbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .fbtn.active { background: var(--masthead); color: #F4F3EC; border-color: var(--masthead); }
   input[type="search"] { border: 1px solid var(--rule); background: var(--paper); padding: 6px 10px; font-size: 13px; min-width: 240px; color: var(--ink); }
   .table-wrap { overflow-x: auto; background: var(--paper); border-top: 1.5px solid var(--ink); border-bottom: 1px solid var(--rule); }
   table { width: 100%; border-collapse: collapse; text-align: left; }
-  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 10px 12px; border-bottom: 1px solid var(--rule); background: var(--recessed); }
-  td { padding: 10px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); padding: 9px 12px; border-bottom: 1px solid var(--rule); background: var(--recessed); }
+  td { padding: 9px 12px; border-bottom: 1px solid var(--rule); vertical-align: top; }
   .num { color: var(--muted); width: 52px; }
   .mark { display: inline-block; font-family: var(--mono); font-size: 11.5px; font-weight: 700; }
   .mark-ok { color: var(--ok); }
   .mark-warn { color: var(--warn); }
   .mark-danger { color: var(--danger); }
   .mark-neutral { color: var(--muted); }
-  .reason { max-width: 440px; color: var(--ink-2); font-size: 13px; }
+  .reason { max-width: 440px; color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
   .args summary { font-size: 11.5px; color: var(--accent); cursor: pointer; margin-top: 4px; }
   .args pre { margin: 6px 0 0; padding: 8px; background: var(--recessed); font-size: 11.5px; overflow-x: auto; max-width: 440px; }
   .hash { font-size: 12px; }
-  .empty { color: var(--muted); font-style: italic; margin: 8px 0; }
-  footer { margin-top: 32px; padding-top: 12px; border-top: 1px solid var(--rule); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  .empty { color: var(--muted); font-style: italic; margin: 6px 0; }
+  footer { margin-top: 28px; padding-top: 12px; border-top: 1px solid var(--rule); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+  @media (max-width: 900px) {
+    .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .kpi:nth-child(3) { border-right: none; }
+    .kpi:nth-child(-n+3) { border-bottom: 1px solid var(--rule); }
+  }
+  @media (max-width: 640px) {
+    body { font-size: 13px; }
+    header { padding: 12px 14px; gap: 4px; }
+    header h1 { font-size: 16px; }
+    header .meta { font-size: 11px; }
+    main { padding: 12px 14px 32px; }
+    .verify-banner { padding: 9px 11px; margin-bottom: 12px; font-size: 12.5px; gap: 6px; }
+    .audit-path { max-width: 190px; }
+    .kpis { margin-bottom: 14px; }
+    .kpi { padding: 8px 9px; }
+    .kpi .lbl { font-size: 9.5px; letter-spacing: 0.04em; }
+    .kpi .val { font-size: 19px; margin-top: 2px; }
+    section { margin-bottom: 16px; }
+    h2 { font-size: 12.5px; margin-bottom: 8px; padding-bottom: 4px; }
+    .plan-row { padding: 8px 10px; gap: 6px; }
+    .cmd { font-size: 11px; padding: 3px 6px; }
+    .toolbar { gap: 6px; margin-bottom: 8px; }
+    .filters { gap: 4px; }
+    .fbtn { padding: 4px 6.5px; font-size: 11px; }
+    input[type="search"] { width: 100%; min-width: 0; font-size: 12.5px; padding: 5px 8px; }
+    th, td { padding: 7px 8px; font-size: 12px; }
+    .table-wrap table { min-width: 760px; }
+    .pins-wrap table { min-width: 480px; }
+    .reason { max-width: 340px; font-size: 12px; }
+  }
+  @media print {
+    body { background: #fff; color: #000; }
+    header { background: #fff; color: #000; border-bottom: 2px solid #000; padding: 10px 0; }
+    header .meta { color: #333; }
+    main { max-width: none; padding: 12px 0; }
+    .toolbar { display: none; }
+    .table-wrap { overflow: visible; }
+    tr { break-inside: avoid; }
+    .verify-ok, .verify-bad, .kpis, th { background: #fff; }
+  }
 </style>
 </head>
 <body>
 <header>
   <div>
     <h1>mcp-lockout · Governance &amp; Audit Dossier</h1>
-    <div class="meta">Mode: <span class="mono">lockout</span> · Workspace: <span class="mono">/tmp/mcp-lockout-demo-MHqCJL</span></div>
+    <div class="meta">Mode: <span class="mono">lockout</span> · Workspace: <span class="mono">/tmp/mcp-lockout-demo-prYDjS</span></div>
   </div>
-  <div class="meta mono">Generated 2026-12-16T14:51:29.611Z</div>
+  <div class="meta mono">Generated 2026-12-19T17:40:18.851Z</div>
 </header>
 <main>
   <div class="verify-banner verify-ok">
     <span>HMAC-SHA256 Chain Verified (7 entries intact)</span>
-    <span class="mono" style="font-size:12px;">/tmp/mcp-lockout-demo-MHqCJL/.mcp-lockout/audit.jsonl</span>
+    <span class="verify-meta"><span class="key-badge mono key-file">key: local-file</span><span class="mono audit-path" title="/tmp/mcp-lockout-demo-prYDjS/.mcp-lockout/audit.jsonl">/tmp/mcp-lockout-demo-prYDjS/.mcp-lockout/audit.jsonl</span></span>
   </div>
 
   <div class="kpis">
     <div class="kpi"><div class="lbl">Audited Events</div><div class="val mono">7</div></div>
     <div class="kpi"><div class="lbl">Blocked Threats</div><div class="val mono danger">1</div></div>
-    <div class="kpi"><div class="lbl">Preflight Simulations</div><div class="val mono warn">4</div></div>
+    <div class="kpi"><div class="lbl">Preflight Sims</div><div class="val mono warn">4</div></div>
     <div class="kpi"><div class="lbl">Human Releases</div><div class="val mono ok">1</div></div>
     <div class="kpi"><div class="lbl">Pending Locks</div><div class="val mono">3</div></div>
-    <div class="kpi"><div class="lbl">Pinned Tool Schemas</div><div class="val mono">4</div></div>
+    <div class="kpi"><div class="lbl">Pinned Schemas</div><div class="val mono">4</div></div>
   </div>
 
   <section>
@@ -111,94 +158,132 @@
 
   <section>
     <h2>HMAC-Chained Event Ledger</h2>
+    
     <div class="toolbar">
-      <div class="filters" role="tablist">
-        <button class="fbtn active" data-filter="all" type="button">All (7)</button>
-        <button class="fbtn" data-filter="blocked" type="button">Blocked (1)</button>
-        <button class="fbtn" data-filter="preflight" type="button">Preflight (4)</button>
-        <button class="fbtn" data-filter="approved" type="button">Approved (1)</button>
-        <button class="fbtn" data-filter="read" type="button">Read</button>
+      <div class="filters" role="tablist" aria-label="Filter audit events by status">
+        <button class="fbtn active" role="tab" aria-selected="true" aria-controls="ledger-panel" data-filter="all" type="button">All (7)</button>
+        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="blocked" type="button">Blocked (1)</button>
+        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="preflight" type="button">Preflight (4)</button>
+        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="approved" type="button">Approved (1)</button>
+        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="read" type="button">Read</button>
       </div>
       <input id="q" type="search" placeholder="Filter by tool, actor, client, hash..." aria-label="Filter audit entries">
     </div>
-    <div class="table-wrap">
+    <div id="ledger-panel" role="tabpanel" class="table-wrap">
       <table>
         <thead>
           <tr><th>Seq</th><th>Timestamp (UTC)</th><th>Tool · Actor</th><th>Status</th><th>Decision &amp; Arguments</th><th>Plan / HMAC</th></tr>
         </thead>
         <tbody id="rows">
-          <tr data-bucket="approved" data-search="7 local:antigravity claude-code@2.1 demo-ops write_file approved_execute released by local:operator 4d3b474b529144afc0424eaf5efabff90f7761d98315b5d4f80586f37e126911">
+          <tr data-bucket="approved" data-search="7 local:antigravity claude-code@2.1 demo-ops write_file approved_execute released by local:operator de5b453c500afd4b606d7f8613b8a13135eeb0a1c5a389cd0e5505735791759e">
   <td class="mono num">#7</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">write_file</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-ok">approved_execute</span></td>
   <td><div class="reason">Released by local:operator</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
-  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-MHqCJL/prod.yaml&quot;,
+  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-prYDjS/prod.yaml&quot;,
   &quot;content&quot;: &quot;replicas: 4\nreadonly: true\n&quot;
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: 8a6f73d1f211921ab74e7521a5a84b85128458a69a3c81040de6ff0da9f2dd3f">4d3b474b5291<div class="sub">8a6f73d1f211…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 125921546a84191b667896d0f72591677347122180bcc6c8a29053ae7b2f8d87">de5b453c500a<div class="sub">125921546a84…</div></td>
 </tr>
-<tr data-bucket="blocked" data-search="6 local:antigravity claude-code@2.1 demo-ops write_file blocked_tamper provided _lockout_plan_hash (4d3b474b5291) does not match actual payload hash (548f10bd9266). parameters changed after preflight. ">
+<tr data-bucket="blocked" data-search="6 local:antigravity claude-code@2.1 demo-ops write_file blocked_tamper provided _lockout_plan_hash (de5b453c500a) does not match actual payload hash (45a9012ffd8c). parameters changed after preflight. ">
   <td class="mono num">#6</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">write_file</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-danger">blocked_tamper</span></td>
-  <td><div class="reason">Provided _lockout_plan_hash (4d3b474b5291) does not match actual payload hash (548f10bd9266). Parameters changed after preflight.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
-  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-MHqCJL/prod.yaml&quot;,
+  <td><div class="reason">Provided _lockout_plan_hash (de5b453c500a) does not match actual payload hash (45a9012ffd8c). Parameters changed after preflight.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
+  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-prYDjS/prod.yaml&quot;,
   &quot;content&quot;: &quot;replicas: 99\nreadonly: false\n&quot;,
-  &quot;_lockout_plan_hash&quot;: &quot;4d3b474b5291&quot;
+  &quot;_lockout_plan_hash&quot;: &quot;de5b453c500a&quot;
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: ed41267f6f52b59bbfcb4190bcbe5d6a19cb532007549645f7d82a04aed565f0">—<div class="sub">ed41267f6f52…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 128f8ce4f83c60c0c680c0e1b785666d8f6165db4f933486efcc23fa6a8c95c8">—<div class="sub">128f8ce4f83c…</div></td>
 </tr>
-<tr data-bucket="preflight" data-search="5 local:antigravity claude-code@2.1 demo-ops write_file preflight_locked would overwrite &quot;prod.yaml&quot; (+1 / -1 lines). disk untouched. 4d3b474b529144afc0424eaf5efabff90f7761d98315b5d4f80586f37e126911">
+<tr data-bucket="preflight" data-search="5 local:antigravity claude-code@2.1 demo-ops write_file preflight_locked would overwrite &quot;prod.yaml&quot; (+1 / -1 lines). disk untouched. de5b453c500afd4b606d7f8613b8a13135eeb0a1c5a389cd0e5505735791759e">
   <td class="mono num">#5</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">write_file</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-warn">preflight_locked</span></td>
   <td><div class="reason">Would OVERWRITE &quot;prod.yaml&quot; (+1 / -1 lines). Disk untouched.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
-  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-MHqCJL/prod.yaml&quot;,
+  &quot;path&quot;: &quot;/tmp/mcp-lockout-demo-prYDjS/prod.yaml&quot;,
   &quot;content&quot;: &quot;replicas: 4\nreadonly: true\n&quot;
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: c07915adba409a14a5cf26c364fdfaa2ce4df84f88250547d1e36fda59553d38">4d3b474b5291<div class="sub">c07915adba40…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: e80e689e9085ec97a74e5ccea862583a68c4178a8d97f269b468a2b9cb9b31e4">de5b453c500a<div class="sub">e80e689e9085…</div></td>
 </tr>
 <tr data-bucket="preflight" data-search="4 local:antigravity claude-code@2.1 demo-ops deploy_model dry_run_native forced native &quot;dry_run=true&quot; dry-run on &quot;demo-ops.deploy_model&quot;. real execution remains locked. 345816648e6417e602a7240a554fc5402aae91949377e9484b9dd599fd7625f2">
   <td class="mono num">#4</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">deploy_model</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-warn">dry_run_native</span></td>
   <td><div class="reason">Forced native &quot;dry_run=true&quot; dry-run on &quot;demo-ops.deploy_model&quot;. Real execution remains locked.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
   &quot;workspace&quot;: &quot;prod-bi&quot;,
   &quot;dry_run&quot;: false
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: 04ddad10b03e846a29d27631bc7a23506da169ec2c29c72a75caab440f3fc5d6">345816648e64<div class="sub">04ddad10b03e…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 7836adea205177705ffcfe35ee211a84d73efda7aa544422a58bc754e8711396">345816648e64<div class="sub">7836adea2051…</div></td>
 </tr>
 <tr data-bucket="preflight" data-search="3 local:antigravity claude-code@2.1 demo-ops run_sql preflight_locked drop targeting &quot;invoices&quot; (critical risk: multi-statement sql batch detected (2 statements; potential sql injection or stacked mutation).). database untouched. 124bfe5dcbe29eec1de56b1772a6b6f17b17994813083c80cc3c4031b438bcc6">
   <td class="mono num">#3</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">run_sql</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-warn">preflight_locked</span></td>
   <td><div class="reason">DROP targeting &quot;invoices&quot; (CRITICAL risk: Multi-statement SQL batch detected (2 statements; potential SQL injection or stacked mutation).). Database untouched.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
   &quot;sql&quot;: &quot;/* cleanup */ SELECT 1; DROP TABLE invoices&quot;
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: 00d9edc7a1d1c0f11432d501a557305bcb4ecaf7795b88c97fd83eb28995fbd7">124bfe5dcbe2<div class="sub">00d9edc7a1d1…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 41903fac5403fddf67ba227cb3cd377f53d4846e56f5ea555fdcb9d2477deee7">124bfe5dcbe2<div class="sub">41903fac5403…</div></td>
 </tr>
 <tr data-bucket="preflight" data-search="2 local:antigravity claude-code@2.1 demo-ops run_sql preflight_locked live sqlite rollback simulation on &quot;ops.sqlite&quot; (0 committed): delete would affect 48 of 120 rows (40%) in &quot;invoices&quot;. d5962c499e32bdd6e33dead9bd47a5f350e98abf3d3e898f9c339382c0313d6a">
   <td class="mono num">#2</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">run_sql</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-warn">preflight_locked</span></td>
   <td><div class="reason">Live SQLite ROLLBACK simulation on &quot;ops.sqlite&quot; (0 committed): DELETE would affect 48 of 120 rows (40%) in &quot;invoices&quot;.</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{
   &quot;sql&quot;: &quot;DELETE FROM invoices WHERE status = &#39;draft&#39;&quot;
 }</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: 0533534c893bb0ec19aa7fdb0f6622fb3aa26703910891e7f712e2a801d200d7">d5962c499e32<div class="sub">0533534c893b…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 8e6b9e745c7c0af0c943ed166907a2a49b6b2c94bccacec7ac3358575164a2d7">d5962c499e32<div class="sub">8e6b9e745c7c…</div></td>
 </tr>
 <tr data-bucket="read" data-search="1 local:antigravity claude-code@2.1 demo-ops list_items allowed_read  ">
   <td class="mono num">#1</td>
-  <td class="mono nowrap">2026-12-16 14:51:29Z</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
   <td><div class="strong">demo-ops.<span class="mono">list_items</span></div><div class="sub">local:antigravity · claude-code@2.1</div></td>
   <td><span class="mark mark-neutral">allowed_read</span></td>
   <td><div class="reason">—</div><details class="args"><summary>Redacted arguments</summary><pre class="mono">{}</pre></details></td>
-  <td class="mono hash" title="HMAC-SHA256: 0a050bbfd4a709c1170ac801389fea6dc80574c5721fd2679180fb98ad844813">—<div class="sub">0a050bbfd4a7…</div></td>
+  <td class="mono hash" title="HMAC-SHA256: 970d3403ef0278beacfa629342b9178604a89e189fd80cc96514408c004cc6b3">—<div class="sub">970d3403ef02…</div></td>
+</tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Pinned Tool Schemas (Rug-Pull Baseline)</h2>
+    <div class="table-wrap pins-wrap">
+      <table>
+        <thead>
+          <tr><th>Server</th><th>Tool</th><th>SHA-256 Fingerprint</th><th>Pinned At (UTC)</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+  <td class="strong">demo-ops</td>
+  <td class="mono">list_items</td>
+  <td class="mono hash" title="SHA-256: abed6381333dddf8e1e7574068e37b5d9748d537ac49166fbdfff4d8c153d66a">abed6381333dddf8…</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
+</tr>
+<tr>
+  <td class="strong">demo-ops</td>
+  <td class="mono">write_file</td>
+  <td class="mono hash" title="SHA-256: 8698f0d04c69e04dfaef61c31bd8df0ed499efa7006c76bf7793102e14eaea64">8698f0d04c69e04d…</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
+</tr>
+<tr>
+  <td class="strong">demo-ops</td>
+  <td class="mono">run_sql</td>
+  <td class="mono hash" title="SHA-256: 9ad870716366ca277149cde185f2326f9172290bba2c39abfc1ca730ad308f7b">9ad870716366ca27…</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
+</tr>
+<tr>
+  <td class="strong">demo-ops</td>
+  <td class="mono">deploy_model</td>
+  <td class="mono hash" title="SHA-256: d0e7df3bf3b70002c0cec962d45e9a14ef69bfd2a4e32311c7fac493e00b25df">d0e7df3bf3b70002…</td>
+  <td class="mono nowrap">2026-12-19 17:40:18Z</td>
 </tr>
         </tbody>
       </table>
@@ -211,7 +296,7 @@
   </footer>
 </main>
 <script>
-  const btns = document.querySelectorAll('.fbtn');
+  const btns = Array.from(document.querySelectorAll('.fbtn'));
   const q = document.getElementById('q');
   const rows = Array.from(document.querySelectorAll('#rows tr[data-bucket]'));
   let active = 'all';
@@ -223,12 +308,29 @@
       r.style.display = okBucket && okSearch ? '' : 'none';
     }
   }
-  btns.forEach(b => b.addEventListener('click', () => {
-    btns.forEach(x => x.classList.remove('active'));
-    b.classList.add('active');
-    active = b.dataset.filter || 'all';
+  function selectTab(btn) {
+    btns.forEach(x => {
+      const isSelected = x === btn;
+      x.classList.toggle('active', isSelected);
+      x.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    });
+    active = btn.dataset.filter || 'all';
     apply();
-  }));
+  }
+  btns.forEach((b, idx) => {
+    b.addEventListener('click', () => selectTab(b));
+    b.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') {
+        const next = btns[(idx + 1) % btns.length];
+        next.focus();
+        selectTab(next);
+      } else if (e.key === 'ArrowLeft') {
+        const prev = btns[(idx - 1 + btns.length) % btns.length];
+        prev.focus();
+        selectTab(prev);
+      }
+    });
+  });
   q.addEventListener('input', apply);
 </script>
 </body>

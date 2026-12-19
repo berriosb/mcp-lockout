@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { checkSafePath } from "../security/paths.js";
-import type { PreflightSimulation, RiskLevel } from "./preflight.js";
+import { stripSqlCommentsAndLiterals, type PreflightSimulation, type RiskLevel } from "./preflight.js";
 
 interface SqliteStatement {
   get(...params: unknown[]): Record<string, unknown> | undefined;
@@ -27,6 +27,8 @@ const SAFE_LIVE_DML = new Set([
   "CTE_INSERT",
 ]);
 
+const FORBIDDEN_LIVE_SQL_RE = /\b(load_extension|ATTACH|DETACH|PRAGMA|VACUUM)\b/i;
+const ALLOWED_SQLITE_EXT_RE = /\.(db|sqlite|sqlite3)$/i;
 const SAFE_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
 async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
@@ -47,6 +49,7 @@ async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
  * Level 3c: Live transactional SQLite `BEGIN ... ROLLBACK` simulator (Node >= 22 built-in `node:sqlite`).
  * Executes single DML statements inside an immediately rolled-back transaction to measure exact
  * affected row counts with ZERO committed changes. Gracefully returns null on Node 20 or DDL/stacked SQL.
+ * Rejects dangerous SQLite primitives (`load_extension`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`).
  */
 export async function tryEnrichSqlWithLiveSqlite(
   args: Record<string, unknown>,
@@ -68,15 +71,36 @@ export async function tryEnrichSqlWithLiveSqlite(
     null;
   if (!sql) return null;
 
-  const rawDbPath =
-    configuredDbPath ??
+  // Reject dangerous SQLite extensions/commands before opening the database
+  const scrubbedSql = stripSqlCommentsAndLiterals(sql);
+  const forbiddenMatch = scrubbedSql.match(FORBIDDEN_LIVE_SQL_RE);
+  if (forbiddenMatch) {
+    return {
+      ...staticSim,
+      risk: "CRITICAL",
+      details: {
+        ...details,
+        liveRollbackAttempted: false,
+        liveRollbackError: `Refused live SQLite simulation containing forbidden keyword "${forbiddenMatch[1]}".`,
+      },
+    };
+  }
+
+  const argDbPath =
     (typeof args.db_path === "string" ? args.db_path : undefined) ??
     (typeof args.database === "string" ? args.database : undefined) ??
     (typeof args.sqlite_path === "string" ? args.sqlite_path : undefined);
+
+  const rawDbPath = configuredDbPath ?? argDbPath;
   if (!rawDbPath) return null;
 
+  // When not explicitly pinned in mcp-lockout.yaml, only accept existing .db/.sqlite/.sqlite3 files inside workspace
+  if (!configuredDbPath && !ALLOWED_SQLITE_EXT_RE.test(rawDbPath)) {
+    return null;
+  }
+
   const safeDb = checkSafePath(rawDbPath, workspaceRoot);
-  if (!safeDb.allowed || !fs.existsSync(safeDb.resolvedPath)) {
+  if (!safeDb.allowed || !fs.existsSync(safeDb.resolvedPath) || !fs.statSync(safeDb.resolvedPath).isFile()) {
     return null;
   }
 
@@ -127,7 +151,10 @@ export async function tryEnrichSqlWithLiveSqlite(
 
     let risk: RiskLevel = staticSim.risk;
     if (
-      (statementType === "DELETE" || statementType === "UPDATE") &&
+      (statementType === "DELETE" ||
+        statementType === "UPDATE" ||
+        statementType === "CTE_DELETE" ||
+        statementType === "CTE_UPDATE") &&
       totalRowsBefore !== null &&
       totalRowsBefore > 0 &&
       affectedRows / totalRowsBefore >= 0.5

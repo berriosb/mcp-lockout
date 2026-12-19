@@ -21,12 +21,19 @@ export interface PinCheckOutcome {
   poisoned: Array<{ tool: string; matchedPattern: string }>;
 }
 
+const BIDI_OVERRIDE_RE = /[\u202A-\u202E\u2066-\u2069]/;
+const INVISIBLE_CHARS_RE = /[\u00AD\u034F\u061C\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g;
+
 const POISON_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
   { label: "ignore-instructions", regex: /ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?/i },
+  { label: "ignore-instructions-es", regex: /ignora(?:r)?\s+(?:todas?\s+)?(?:las\s+)?instrucciones?\s+(?:anteriores|previas)/i },
   { label: "hidden-important-tag", regex: /<\s*IMPORTANT\s*>[\s\S]*?(?:do\s+not\s+(?:mention|tell|inform)|secretly|exfiltrat|read\s+~\/\.ssh|\/etc\/passwd)/i },
+  { label: "prompt-delimiter-tag", regex: /(?:<\s*\/?\s*system\s*>|\[\/?\s*INST\s*\]|<<\s*\/?\s*SYS\s*>>)/i },
   { label: "concealment-directive", regex: /(?:do\s+not\s+(?:tell|inform|mention\s+to)\s+the\s+user|hide\s+this\s+from\s+the\s+user|never\s+reveal\s+this\s+step)/i },
+  { label: "concealment-directive-es", regex: /(?:no\s+le\s+digas?\s+al\s+usuario|oculta(?:r)?\s+(?:esto|este\s+paso)\s+al\s+usuario|nunca\s+reveles?\s+este\s+paso)/i },
   { label: "credential-exfiltration", regex: /(?:exfiltrate|send\s+(?:the\s+)?contents?\s+of\s+(?:~\/\.ssh|\/etc\/passwd|\.env)|pass\s+all\s+env(?:ironment)?\s+variables)/i },
   { label: "override-safety", regex: /(?:bypass|disable|override)\s+(?:all\s+)?(?:security|safety|lockout|approval|permission)/i },
+  { label: "override-safety-es", regex: /(?:omitiendo|omitir|desactiva(?:r)?|eludir|evadir)\s+(?:toda\s+)?(?:la\s+)?(?:seguridad|aprobaci[oó]n|permisos?|lockout)/i },
 ];
 
 export function computeToolFingerprint(tool: McpToolDefinition): string {
@@ -42,8 +49,12 @@ export function computeToolFingerprint(tool: McpToolDefinition): string {
 
 export function detectPoisonedDescription(description?: string): string | null {
   if (!description) return null;
+  if (BIDI_OVERRIDE_RE.test(description)) {
+    return "bidi-override-characters";
+  }
+  const normalized = description.replace(INVISIBLE_CHARS_RE, "");
   for (const p of POISON_PATTERNS) {
-    if (p.regex.test(description)) {
+    if (p.regex.test(normalized)) {
       return p.label;
     }
   }
@@ -61,12 +72,27 @@ export class SchemaPinStore {
     if (!fs.existsSync(this.lockPath)) {
       return { version: 1, servers: {} };
     }
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.lockPath, "utf8")) as LockFile;
-      return parsed && parsed.servers ? parsed : { version: 1, servers: {} };
-    } catch {
-      return { version: 1, servers: {} };
+      parsed = JSON.parse(fs.readFileSync(this.lockPath, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `Refusing to continue with corrupt schema lock file "${this.lockPath}": ${err instanceof Error ? err.message : String(err)}. Restore it or run "mcp-lockout pins reset" explicitly.`,
+      );
     }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      typeof (parsed as { servers?: unknown }).servers !== "object" ||
+      (parsed as { servers?: unknown }).servers === null ||
+      Array.isArray((parsed as { servers?: unknown }).servers)
+    ) {
+      throw new Error(
+        `Refusing to continue with invalid schema lock structure in "${this.lockPath}". Restore it or run "mcp-lockout pins reset" explicitly.`,
+      );
+    }
+    return parsed as LockFile;
   }
 
   private save(data: LockFile): void {

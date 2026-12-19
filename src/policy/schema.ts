@@ -13,7 +13,7 @@ export const SimulatorsConfigSchema = z
     sqlPreview: z.boolean().default(true),
     sqlitePreviewDb: z.string().optional(),
   })
-  .default({});
+  .prefault({});
 
 export const BlastRadiusSchema = z
   .object({
@@ -74,7 +74,7 @@ export const AuditConfigSchema = z
     failClosed: z.boolean().default(true),
     hmacKeyEnv: z.string().default("MCP_LOCKOUT_HMAC_KEY"),
   })
-  .default({});
+  .prefault({});
 
 export const LockoutConfigSchema = z.object({
   version: z.literal(1).default(1),

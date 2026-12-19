@@ -30,3 +30,5 @@ jobs:
         run: pnpm run build
       - name: Test
         run: pnpm test
+      - name: Dependency audit (prod)
+        run: pnpm audit --prod --audit-level=high

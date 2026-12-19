@@ -19,6 +19,7 @@ export interface UpstreamBridge {
   readonly transportKind: "stdio" | "streamable-http";
   start(onMessage: (msg: Record<string, unknown>) => void, onExit: (code: number) => void): void;
   send(msg: Record<string, unknown>): Promise<void>;
+  setProtocolVersion?(version: string): void;
   stop(): void;
 }
 
@@ -28,6 +29,8 @@ export interface UpstreamBridge {
 export class StdioUpstreamBridge implements UpstreamBridge {
   readonly transportKind = "stdio" as const;
   private child: ChildProcessWithoutNullStreams | null = null;
+  private exitReported = false;
+  private killTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly command: string,
@@ -37,6 +40,16 @@ export class StdioUpstreamBridge implements UpstreamBridge {
   ) {}
 
   start(onMessage: (msg: Record<string, unknown>) => void, onExit: (code: number) => void): void {
+    const reportExit = (code: number) => {
+      if (this.killTimer) {
+        clearTimeout(this.killTimer);
+        this.killTimer = null;
+      }
+      if (this.exitReported) return;
+      this.exitReported = true;
+      onExit(code);
+    };
+
     const child = spawn(this.command, this.args, {
       env: { ...process.env, ...this.env },
       stdio: ["pipe", "pipe", "pipe"],
@@ -49,7 +62,7 @@ export class StdioUpstreamBridge implements UpstreamBridge {
 
     child.on("error", (err) => {
       this.errOutput.write(`[mcp-lockout] Failed to spawn upstream "${this.command}": ${err.message}\n`);
-      onExit(1);
+      reportExit(1);
     });
 
     const rl = readline.createInterface({ input: child.stdout });
@@ -64,21 +77,41 @@ export class StdioUpstreamBridge implements UpstreamBridge {
     });
 
     child.on("exit", (code) => {
-      onExit(code ?? 0);
+      reportExit(code ?? 0);
     });
   }
 
   async send(msg: Record<string, unknown>): Promise<void> {
-    if (!this.child || this.child.killed) {
+    if (!this.child || this.child.killed || this.exitReported) {
       throw new Error("Upstream stdio MCP server is not running.");
     }
     this.child.stdin.write(`${JSON.stringify(msg)}\n`);
   }
 
   stop(): void {
-    if (this.child && !this.child.killed) {
-      this.child.stdin.end();
-      this.child.kill("SIGTERM");
+    const child = this.child;
+    if (!child || this.exitReported) return;
+    try {
+      child.stdin.end();
+    } catch {
+      // ignore closed pipe
+    }
+    if (!child.killed) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      this.killTimer = setTimeout(() => {
+        if (!this.exitReported && child.exitCode === null) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+      }, 2000);
+      this.killTimer.unref();
     }
   }
 }
@@ -107,27 +140,102 @@ export function parseSseJsonMessages(body: string): Array<Record<string, unknown
   return results;
 }
 
+export interface StreamableHttpBridgeOptions {
+  allowInsecureHttp?: boolean;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const clean = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return clean === "localhost" || clean === "::1" || clean === "127.0.0.1" || /^127\.\d+\.\d+\.\d+$/.test(clean);
+}
+
+async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
+  const contentLengthHeader = res.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number(contentLengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      throw new Error(`Remote MCP response exceeds maxResponseBytes (${declared} > ${maxBytes})`);
+    }
+  }
+
+  if (!res.body) {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Remote MCP response exceeds maxResponseBytes (${maxBytes})`);
+    }
+    return text;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Remote MCP response exceeds maxResponseBytes (${total} > ${maxBytes})`);
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
+
 /**
  * Remote Streamable HTTP (MCP 2025-11-25 & 2026-07-28) upstream bridge.
- * Supports JSON responses, SSE responses, Mcp-Session-Id propagation, 2026-07-28 Mcp-Method/Mcp-Name
- * headers, and environment-sourced Bearer authentication (never raw tokens in CLI args).
+ * Supports JSON responses, SSE responses, Mcp-Session-Id propagation, Mcp-Protocol-Version,
+ * 2026-07-28 Mcp-Method/Mcp-Name headers, HTTPS enforcement for non-loopback hosts, timeouts,
+ * bounded response size, and environment-sourced Bearer authentication.
  */
 export class StreamableHttpUpstreamBridge implements UpstreamBridge {
   readonly transportKind = "streamable-http" as const;
   private onMessage: ((msg: Record<string, unknown>) => void) | null = null;
   private onExit: ((code: number) => void) | null = null;
   private sessionId: string | null = null;
+  private protocolVersion: string | null = null;
   private stopped = false;
+  private readonly timeoutMs: number;
+  private readonly maxResponseBytes: number;
+  private readonly activeControllers = new Set<AbortController>();
 
   constructor(
     private readonly url: string,
     private readonly authEnv?: string,
     private readonly extraHeaders?: Record<string, string>,
-  ) {}
+    options?: StreamableHttpBridgeOptions,
+  ) {
+    const parsed = new URL(url);
+    const hasAuthHeader = Object.keys(extraHeaders ?? {}).some(
+      (k) => k.toLowerCase() === "authorization",
+    );
+    const isPlaintextRemote =
+      parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname) && !options?.allowInsecureHttp;
+    if (isPlaintextRemote) {
+      const detail =
+        authEnv || hasAuthHeader ? " with authentication credentials" : "";
+      throw new Error(
+        `Refusing plaintext http:// remote MCP connection${detail} to "${parsed.hostname}". Use https:// or pass allowInsecureHttp/--allow-insecure-http explicitly.`,
+      );
+    }
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      throw new Error(`Unsupported remote MCP URL protocol "${parsed.protocol}".`);
+    }
+    this.timeoutMs = options?.timeoutMs ?? 30_000;
+    this.maxResponseBytes = options?.maxResponseBytes ?? 5 * 1024 * 1024;
+  }
 
   start(onMessage: (msg: Record<string, unknown>) => void, onExit: (code: number) => void): void {
     this.onMessage = onMessage;
     this.onExit = onExit;
+  }
+
+  setProtocolVersion(version: string): void {
+    this.protocolVersion = version;
   }
 
   async send(msg: Record<string, unknown>): Promise<void> {
@@ -140,6 +248,9 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
 
     if (this.sessionId) {
       headers["Mcp-Session-Id"] = this.sessionId;
+    }
+    if (this.protocolVersion) {
+      headers["Mcp-Protocol-Version"] = this.protocolVersion;
     }
     if (typeof msg.method === "string") {
       headers["Mcp-Method"] = msg.method;
@@ -155,13 +266,23 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
       }
     }
 
+    const controller = new AbortController();
+    this.activeControllers.add(controller);
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`Remote MCP request timed out after ${this.timeoutMs}ms`));
+    }, this.timeoutMs);
+    timer.unref();
+
     const id = msg.id;
     try {
       const res = await fetch(this.url, {
         method: "POST",
         headers,
         body: JSON.stringify(msg),
+        signal: controller.signal,
       });
+
+      if (this.stopped) return;
 
       const returnedSession = res.headers.get("mcp-session-id");
       if (returnedSession) {
@@ -173,7 +294,9 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
       }
 
       const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
-      const rawText = await res.text();
+      const rawText = await readResponseTextCapped(res, this.maxResponseBytes);
+
+      if (this.stopped) return;
 
       if (!res.ok) {
         if (id !== undefined) {
@@ -192,6 +315,7 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
       if (contentType.includes("text/event-stream")) {
         const frames = parseSseJsonMessages(rawText);
         for (const frame of frames) {
+          if (this.stopped) return;
           this.onMessage?.(frame);
         }
         return;
@@ -202,24 +326,36 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
         this.onMessage?.(parsed);
       }
     } catch (err) {
+      if (this.stopped) return;
       if (id !== undefined) {
+        const errMsg =
+          err instanceof Error && err.name === "AbortError"
+            ? `Remote MCP request timed out after ${this.timeoutMs}ms (${this.url})`
+            : `Remote MCP request failed (${this.url}): ${
+                err instanceof Error ? err.message : String(err)
+              }`;
         this.onMessage?.({
           jsonrpc: "2.0",
           id,
           error: {
             code: -32000,
-            message: `Remote MCP request failed (${this.url}): ${
-              err instanceof Error ? err.message : String(err)
-            }`,
+            message: errMsg,
           },
         });
       }
+    } finally {
+      clearTimeout(timer);
+      this.activeControllers.delete(controller);
     }
   }
 
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    for (const controller of this.activeControllers) {
+      controller.abort();
+    }
+    this.activeControllers.clear();
     this.onExit?.(0);
   }
 }

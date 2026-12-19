@@ -32,12 +32,18 @@ jobs:
           pnpm run build
           pnpm test
       - name: Publish to npm with provenance
+        env:
+          NPM_SECRET_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VER=$(node -p "require('./package.json').version")
           if npm view "mcp-lockout@${VER}" version >/dev/null 2>&1; then
             echo "mcp-lockout@${VER} is already published on npm; skipping publish."
             exit 0
           fi
-          npm publish --provenance --access public
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          if [ -n "${NPM_SECRET_TOKEN}" ]; then
+            echo "Publishing mcp-lockout@${VER} using NPM_TOKEN secret..."
+            NODE_AUTH_TOKEN="${NPM_SECRET_TOKEN}" npm publish --provenance --access public
+          else
+            echo "NPM_TOKEN secret is not set; attempting npm OIDC Trusted Publishing..."
+            npm publish --provenance --access public
+          fi

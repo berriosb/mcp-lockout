@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -14,15 +15,16 @@ function sleepSync(ms: number): void {
 }
 
 /**
- * Zero-dependency advisory file lock using atomic O_CREAT|O_EXCL (`wx`).
- * Prevents TOCTOU races when multiple agent proxies (e.g. Claude Code + OpenCode)
- * concurrently append to audit.jsonl or mutate plans.json.
+ * Zero-dependency advisory file lock using atomic O_CREAT|O_EXCL (`wx`)
+ * with unique ownership tokens so stale recovery never unlinks another
+ * process's newly acquired lock.
  */
 export function withFileLock<T>(targetPath: string, fn: () => T, options?: LockOptions): T {
   const lockPath = `${targetPath}.lock`;
   const timeoutMs = options?.timeoutMs ?? 5000;
   const staleMs = options?.staleMs ?? 15000;
   const retryDelayMs = options?.retryDelayMs ?? 12;
+  const ownerToken = `${process.pid}:${Date.now()}:${randomBytes(4).toString("hex")}`;
 
   fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
 
@@ -32,7 +34,7 @@ export function withFileLock<T>(targetPath: string, fn: () => T, options?: LockO
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, "wx", 0o600);
-      fs.writeFileSync(fd, `${process.pid}:${Date.now()}\n`, "utf8");
+      fs.writeFileSync(fd, `${ownerToken}\n`, "utf8");
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== "EEXIST") {
@@ -64,20 +66,42 @@ export function withFileLock<T>(targetPath: string, fn: () => T, options?: LockO
       // ignore close error
     }
     try {
-      fs.unlinkSync(lockPath);
+      // Verify we still own the lock before removing it
+      const current = fs.readFileSync(lockPath, "utf8").trim();
+      if (current === ownerToken) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
-      // ignore unlink error
+      // ignore unlink/read error if already cleaned up
     }
   }
 }
 
 /**
- * Atomic write via temp file in same directory + renameSync.
- * Ensures readers never observe half-written JSON files.
+ * Crash-safe atomic write via unique temp file in same directory + fsync + renameSync.
+ * Ensures readers never observe truncated or half-written state/config files.
  */
 export function writeFileAtomic(filePath: string, content: string, mode = 0o600): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+  const nonce = randomBytes(4).toString("hex");
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${nonce}.tmp`;
+  const fd = fs.openSync(tmpPath, "w", mode);
+  try {
+    fs.writeFileSync(fd, content, "utf8");
+    fs.fsyncSync(fd);
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+  fs.closeSync(fd);
   fs.renameSync(tmpPath, filePath);
 }

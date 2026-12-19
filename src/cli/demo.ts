@@ -7,7 +7,7 @@ import { defaultConfig, resolveRuntimePolicy, ServerPolicySchema } from "../poli
 import { StdioLockoutProxy } from "../proxy/stdio-proxy.js";
 import { PlanStore } from "../policy/plan-gate.js";
 import {
-  resolveOrCreateHmacKey,
+  getHmacKeyInfo,
   tailAuditLog,
   verifyAuditLog,
 } from "../audit/hmac-log.js";
@@ -194,13 +194,13 @@ export async function runInteractiveDemo(options?: { reportOut?: string }): Prom
       name: "write_file",
       arguments: { path: prodYaml, content: "replicas: 4\nreadonly: true\n" },
     });
-    const key = resolveOrCreateHmacKey(policy.stateDir, cfg.audit.hmacKeyEnv);
-    const verified = verifyAuditLog(policy.auditPath, key);
+    const keyInfo = getHmacKeyInfo(policy.stateDir, cfg.audit.hmacKeyEnv);
+    const verified = verifyAuditLog(policy.auditPath, keyInfo.key);
     log(
       `7. [RELEASE + HMAC] exact approved write applied -> prod.yaml now "${fs.readFileSync(prodYaml, "utf8").trim().replace("\n", " | ")}"`,
     );
     log(
-      `   HMAC-SHA256 audit chain: ${verified.valid ? "VERIFIED OK" : "FAILED"} (${verified.entries} signed entries)\n`,
+      `   HMAC-SHA256 audit chain: ${verified.valid ? "VERIFIED OK" : "FAILED"} (${verified.entries} signed entries, keySource=${keyInfo.source})\n`,
     );
 
     if (options?.reportOut) {
@@ -210,6 +210,7 @@ export async function runInteractiveDemo(options?: { reportOut?: string }): Prom
         auditPath: policy.auditPath,
         workspaceRoot: policy.workspaceRoot,
         effectiveMode: policy.effectiveMode,
+        hmacKeySource: keyInfo.source,
         verifyResult: verified,
         entries: tailAuditLog(policy.auditPath, 500),
         pendingPlans: store.list(["pending"]),

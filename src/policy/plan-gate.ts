@@ -67,12 +67,27 @@ export class PlanStore {
     if (!fs.existsSync(this.filePath)) {
       return { version: 1, plans: {} };
     }
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as PlansFile;
-      return parsed && parsed.plans ? parsed : { version: 1, plans: {} };
-    } catch {
-      return { version: 1, plans: {} };
+      parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8"));
+    } catch (err) {
+      throw new Error(
+        `Refusing to continue with corrupt plans store "${this.filePath}": ${err instanceof Error ? err.message : String(err)}. Inspect or remove it explicitly before approving or executing plans.`,
+      );
     }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      typeof (parsed as { plans?: unknown }).plans !== "object" ||
+      (parsed as { plans?: unknown }).plans === null ||
+      Array.isArray((parsed as { plans?: unknown }).plans)
+    ) {
+      throw new Error(
+        `Refusing to continue with invalid plans store structure in "${this.filePath}".`,
+      );
+    }
+    return parsed as PlansFile;
   }
 
   private save(data: PlansFile): void {
@@ -81,6 +96,17 @@ export class PlanStore {
 
   private isExpired(plan: LockoutPlan, nowMs = Date.now()): boolean {
     return Date.parse(plan.expiresAt) <= nowMs;
+  }
+
+  private normalizePrefix(prefix: string): { ok: true; value: string } | { ok: false; reason: string } {
+    const clean = prefix.trim().toLowerCase();
+    if (!/^[a-f0-9]+$/.test(clean) || clean.length < 6) {
+      return {
+        ok: false,
+        reason: `Plan hash prefix "${prefix}" must be at least 6 hexadecimal characters.`,
+      };
+    }
+    return { ok: true, value: clean };
   }
 
   registerPending(input: {
@@ -113,22 +139,24 @@ export class PlanStore {
   }
 
   findByPrefix(prefix: string): LockoutPlan | null {
-    const clean = prefix.trim().toLowerCase();
-    if (!clean) return null;
+    const normalized = this.normalizePrefix(prefix);
+    if (!normalized.ok) return null;
     const data = this.load();
     const matches = Object.values(data.plans).filter((p) =>
-      p.planHash.toLowerCase().startsWith(clean),
+      p.planHash.toLowerCase().startsWith(normalized.value),
     );
     if (matches.length !== 1) return null;
     return matches[0] ?? null;
   }
 
   approve(prefix: string, actor: string): { ok: boolean; plan?: LockoutPlan; reason?: string } {
+    const normalized = this.normalizePrefix(prefix);
+    if (!normalized.ok) return { ok: false, reason: normalized.reason };
+
     return withFileLock(this.filePath, () => {
       const data = this.load();
-      const clean = prefix.trim().toLowerCase();
       const matches = Object.values(data.plans).filter((p) =>
-        p.planHash.toLowerCase().startsWith(clean),
+        p.planHash.toLowerCase().startsWith(normalized.value),
       );
       if (matches.length === 0) {
         return { ok: false, reason: `No plan found matching "${prefix}".` };
@@ -157,11 +185,13 @@ export class PlanStore {
   }
 
   reject(prefix: string): { ok: boolean; plan?: LockoutPlan; reason?: string } {
+    const normalized = this.normalizePrefix(prefix);
+    if (!normalized.ok) return { ok: false, reason: normalized.reason };
+
     return withFileLock(this.filePath, () => {
       const data = this.load();
-      const clean = prefix.trim().toLowerCase();
       const matches = Object.values(data.plans).filter((p) =>
-        p.planHash.toLowerCase().startsWith(clean),
+        p.planHash.toLowerCase().startsWith(normalized.value),
       );
       if (matches.length !== 1) {
         return { ok: false, reason: `Expected 1 plan for "${prefix}", found ${matches.length}.` };
@@ -197,12 +227,15 @@ export class PlanStore {
           ? args[LOCKOUT_HASH_ARG].trim().toLowerCase()
           : undefined;
 
-      if (providedHash && !expectedHash.startsWith(providedHash)) {
-        return {
-          approved: false,
-          tampered: true,
-          reason: `Provided _lockout_plan_hash (${providedHash}) does not match actual payload hash (${expectedHash.slice(0, 12)}). Parameters changed after preflight.`,
-        };
+      if (providedHash) {
+        const normalized = this.normalizePrefix(providedHash);
+        if (!normalized.ok || !expectedHash.startsWith(normalized.value)) {
+          return {
+            approved: false,
+            tampered: true,
+            reason: `Provided _lockout_plan_hash (${providedHash}) does not match actual payload hash (${expectedHash.slice(0, 12)}). Parameters changed after preflight.`,
+          };
+        }
       }
 
       const data = this.load();
@@ -233,6 +266,34 @@ export class PlanStore {
       data.plans[expectedHash] = plan;
       this.save(data);
       return { approved: true, plan };
+    });
+  }
+
+  /**
+   * Removes expired pending/approved plans (and optionally settled plans older than maxSettledAgeMs).
+   */
+  pruneExpired(nowMs = Date.now(), maxSettledAgeMs?: number): number {
+    if (!fs.existsSync(this.filePath)) return 0;
+    return withFileLock(this.filePath, () => {
+      const data = this.load();
+      let removed = 0;
+      for (const [hash, plan] of Object.entries(data.plans)) {
+        const isExpiredOpen =
+          (plan.status === "pending" || plan.status === "approved") && this.isExpired(plan, nowMs);
+        const settledAt = Date.parse(plan.consumedAt ?? plan.rejectedAt ?? plan.createdAt);
+        const isOldSettled =
+          maxSettledAgeMs !== undefined &&
+          (plan.status === "consumed" || plan.status === "rejected") &&
+          nowMs - settledAt > maxSettledAgeMs;
+        if (isExpiredOpen || isOldSettled) {
+          delete data.plans[hash];
+          removed += 1;
+        }
+      }
+      if (removed > 0) {
+        this.save(data);
+      }
+      return removed;
     });
   }
 

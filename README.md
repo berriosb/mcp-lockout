@@ -65,7 +65,7 @@ When an agent calls a mutating tool under `mode: lockout`, **`mcp-lockout` does 
 ### 1. Route ALL your MCPs across ALL your agents at once
 
 ```bash
-# Discover MCP servers in Claude Code, Cursor, OpenCode, Antigravity & Codex
+# Discover MCP servers in Claude Code, Cursor, OpenCode, Windsurf, Antigravity & Codex
 npx -y mcp-lockout init --apply
 
 # Preview how mcp-lockout will wrap every agent config (dry-run by default!)
@@ -105,20 +105,22 @@ npx -y mcp-lockout unwrap --apply
 }
 ```
 
-Add `--readonly` or export `MCP_LOCKOUT_READONLY=1` for a deployment-level kill switch that **no prompt or server policy can bypass**.
+Remote non-loopback connections enforce `https://` by default (pass `--allow-insecure-http` explicitly only on isolated local/dev networks). Add `--readonly` or export `MCP_LOCKOUT_READONLY=1` for a deployment-level kill switch that **no prompt or server policy can bypass**.
 
-### 3. Live operator console, schema pinning & audit dossiers
+### 3. Diagnostics, operator console, schema pinning & audit dossiers
 
 ```bash
-mcp-lockout watch                          # Real-time single-keypress approval console ([a]/[r])
+mcp-lockout doctor                         # Check Node/SQLite, policy YAML, HMAC key source, lock stores & unprotected MCPs
+mcp-lockout doctor --json                  # Machine-readable posture output for CI/security checks
+mcp-lockout watch                          # Real-time single-keypress approval console ([a]/[r]) with feedback toasts
 mcp-lockout pending                        # List pending lockout plans
-mcp-lockout approve <hash>                 # Release single-use lockout tag for exact payload
+mcp-lockout approve <hash>                 # Release single-use lockout tag for exact payload (>= 6 hex chars)
 mcp-lockout reject <hash>                  # Revoke a pending plan
 mcp-lockout pin list                       # Inspect SHA-256 pinned tool schemas (anti-rug-pull)
 mcp-lockout pin reset [server]             # Re-pin after auditing an upstream server upgrade
 mcp-lockout audit tail                     # View recent calls with actor & client attribution
-mcp-lockout audit verify                   # Cryptographically verify every HMAC link in audit.jsonl
-mcp-lockout audit report --out audit.html  # Generate self-contained offline HTML audit dossier
+mcp-lockout audit verify                   # Cryptographically verify every HMAC link in audit.jsonl (timingSafeEqual)
+mcp-lockout audit report --out audit.html  # Generate responsive offline HTML audit dossier (with Pinned Schemas + print CSS)
 mcp-lockout status                         # Print active security posture & detected agents
 ```
 
@@ -140,5 +142,5 @@ mcp-lockout status                         # Print active security posture & det
 pnpm install
 pnpm run typecheck
 pnpm run build
-pnpm test   # 47 tests across 6 suites
+pnpm test   # 66 tests across 7 suites
 ```

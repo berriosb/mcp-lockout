@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { writeFileAtomic } from "../utils/file-lock.js";
 
 export type AgentFormat = "mcpServers-json" | "opencode-json" | "codex-toml";
 
@@ -16,9 +17,12 @@ export interface AgentTarget {
 export interface DiscoveredServer {
   agentId: string;
   serverName: string;
-  command: string;
+  transport: "stdio" | "streamable-http";
+  command?: string;
   args: string[];
+  url?: string;
   env?: Record<string, string>;
+  headers?: Record<string, string>;
   alreadyWrapped: boolean;
 }
 
@@ -26,9 +30,10 @@ export interface SyncChange {
   agentId: string;
   configPath: string;
   serverName: string;
-  action: "wrap" | "unwrap" | "skip-already-wrapped" | "skip-remote" | "manual-toml";
+  action: "wrap" | "unwrap" | "skip-already-wrapped" | "skip-remote" | "skip-invalid-config" | "manual-toml";
   before?: string;
   after?: string;
+  note?: string;
 }
 
 export function getDefaultAgentTargets(options?: { homeDir?: string; cwd?: string }): AgentTarget[] {
@@ -73,6 +78,12 @@ export function getDefaultAgentTargets(options?: { homeDir?: string; cwd?: strin
       format: "opencode-json",
     },
     {
+      id: "windsurf",
+      label: "Windsurf (~/.codeium/windsurf/mcp_config.json)",
+      configPath: path.join(home, ".codeium", "windsurf", "mcp_config.json"),
+      format: "mcpServers-json",
+    },
+    {
       id: "antigravity",
       label: "Antigravity (~/.gemini/antigravity/mcp_config.json)",
       configPath: path.join(home, ".gemini", "antigravity", "mcp_config.json"),
@@ -113,7 +124,11 @@ function unwrapCommandArgs(
   return { command: origCmd, args: origArgs };
 }
 
-export function discoverServers(targets: readonly AgentTarget[]): DiscoveredServer[] {
+function hasObjectEntries(value: unknown): value is Record<string, string> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0);
+}
+
+export function discoverServers(targets: readonly AgentTarget[], warnings?: string[]): DiscoveredServer[] {
   const discovered: DiscoveredServer[] = [];
 
   for (const target of targets) {
@@ -123,7 +138,10 @@ export function discoverServers(targets: readonly AgentTarget[]): DiscoveredServ
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
-    } catch {
+    } catch (err) {
+      warnings?.push(
+        `Skipped invalid JSON in ${target.configPath}: ${err instanceof Error ? err.message : String(err)}`,
+      );
       continue;
     }
 
@@ -131,42 +149,66 @@ export function discoverServers(targets: readonly AgentTarget[]): DiscoveredServ
       const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
       if (!servers || typeof servers !== "object") continue;
       for (const [name, cfg] of Object.entries(servers)) {
-        if (typeof cfg?.command !== "string") continue;
-        const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
-        const env =
-          cfg.env && typeof cfg.env === "object"
-            ? (cfg.env as Record<string, string>)
-            : undefined;
-        discovered.push({
-          agentId: target.id,
-          serverName: name,
-          command: cfg.command,
-          args,
-          ...(env ? { env } : {}),
-          alreadyWrapped: isWrappedCommand(cfg.command, args),
-        });
+        if (typeof cfg?.command === "string") {
+          const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
+          const env =
+            cfg.env && typeof cfg.env === "object"
+              ? (cfg.env as Record<string, string>)
+              : undefined;
+          discovered.push({
+            agentId: target.id,
+            serverName: name,
+            transport: "stdio",
+            command: cfg.command,
+            args,
+            ...(env ? { env } : {}),
+            alreadyWrapped: isWrappedCommand(cfg.command, args),
+          });
+        } else if (typeof cfg?.url === "string") {
+          const headers = hasObjectEntries(cfg.headers) ? cfg.headers : undefined;
+          discovered.push({
+            agentId: target.id,
+            serverName: name,
+            transport: "streamable-http",
+            args: [],
+            url: cfg.url,
+            ...(headers ? { headers } : {}),
+            alreadyWrapped: false,
+          });
+        }
       }
     } else if (target.format === "opencode-json") {
       const servers = parsed.mcp as Record<string, Record<string, unknown>> | undefined;
       if (!servers || typeof servers !== "object") continue;
       for (const [name, cfg] of Object.entries(servers)) {
-        if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
-          continue;
+        if (cfg?.type === "local" && Array.isArray(cfg.command) && cfg.command.length > 0) {
+          const [cmd, ...rest] = cfg.command.map(String);
+          if (!cmd) continue;
+          const env =
+            cfg.environment && typeof cfg.environment === "object"
+              ? (cfg.environment as Record<string, string>)
+              : undefined;
+          discovered.push({
+            agentId: target.id,
+            serverName: name,
+            transport: "stdio",
+            command: cmd,
+            args: rest,
+            ...(env ? { env } : {}),
+            alreadyWrapped: isWrappedCommand(cmd, rest),
+          });
+        } else if (typeof cfg?.url === "string") {
+          const headers = hasObjectEntries(cfg.headers) ? cfg.headers : undefined;
+          discovered.push({
+            agentId: target.id,
+            serverName: name,
+            transport: "streamable-http",
+            args: [],
+            url: cfg.url,
+            ...(headers ? { headers } : {}),
+            alreadyWrapped: false,
+          });
         }
-        const [cmd, ...rest] = cfg.command.map(String);
-        if (!cmd) continue;
-        const env =
-          cfg.environment && typeof cfg.environment === "object"
-            ? (cfg.environment as Record<string, string>)
-            : undefined;
-        discovered.push({
-          agentId: target.id,
-          serverName: name,
-          command: cmd,
-          args: rest,
-          ...(env ? { env } : {}),
-          alreadyWrapped: isWrappedCommand(cmd, rest),
-        });
       }
     }
   }
@@ -178,10 +220,27 @@ export function buildStarterYaml(discovered: readonly DiscoveredServer[]): strin
   const servers: Record<string, unknown> = {};
   for (const s of discovered) {
     if (servers[s.serverName]) continue;
-    const unwrapped = s.alreadyWrapped ? unwrapCommandArgs(s.command, s.args) : null;
+    const unwrapped =
+      s.alreadyWrapped && s.command ? unwrapCommandArgs(s.command, s.args) : null;
+    const resolvedUrl = unwrapped?.url ?? s.url;
+
+    if (resolvedUrl) {
+      servers[s.serverName] = {
+        url: resolvedUrl,
+        ...(s.headers ? { authEnv: "MCP_SERVER_TOKEN" } : {}),
+        mode: "lockout",
+        simulators: {
+          schemaDryRun: true,
+          fsDiff: false,
+          sqlPreview: true,
+        },
+      };
+      continue;
+    }
+
     servers[s.serverName] = {
-      command: unwrapped ? unwrapped.command : s.command,
-      args: unwrapped ? unwrapped.args : s.args,
+      ...(unwrapped?.command ?? s.command ? { command: unwrapped?.command ?? s.command } : {}),
+      args: unwrapped?.args ?? s.args,
       mode: "lockout",
       simulators: {
         schemaDryRun: true,
@@ -221,6 +280,14 @@ export function buildStarterYaml(discovered: readonly DiscoveredServer[]): strin
   return `# mcp-lockout policy — Industrial Lockout/Tagout (LOTO) for AI agents\n${YAML.stringify(doc)}`;
 }
 
+function getFileModeSafe(filePath: string): number {
+  try {
+    return fs.statSync(filePath).mode & 0o777;
+  } catch {
+    return 0o600;
+  }
+}
+
 export function syncAgentConfigs(options: {
   targets: readonly AgentTarget[];
   lockoutConfigPath: string;
@@ -250,7 +317,14 @@ export function syncAgentConfigs(options: {
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
-    } catch {
+    } catch (err) {
+      changes.push({
+        agentId: target.id,
+        configPath: target.configPath,
+        serverName: "*",
+        action: "skip-invalid-config",
+        note: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      });
       continue;
     }
 
@@ -264,6 +338,7 @@ export function syncAgentConfigs(options: {
         if (typeof cfg?.command !== "string") {
           const remoteUrl = typeof cfg?.url === "string" ? cfg.url : undefined;
           if (options.includeRemote && remoteUrl) {
+            const hasHeaders = hasObjectEntries(cfg.headers);
             const nextArgs = [
               ...binPrefix,
               "wrap",
@@ -281,6 +356,11 @@ export function syncAgentConfigs(options: {
               action: "wrap",
               before: remoteUrl,
               after: `${bin} ${nextArgs.join(" ")}`.trim(),
+              ...(hasHeaders
+                ? {
+                    note: "Remote entry defines HTTP headers; configure authEnv in mcp-lockout.yaml (headers remain preserved on entry).",
+                  }
+                : {}),
             });
             delete cfg.url;
             cfg.command = bin;
@@ -337,6 +417,7 @@ export function syncAgentConfigs(options: {
         if (cfg?.type !== "local" || !Array.isArray(cfg.command) || cfg.command.length === 0) {
           const remoteUrl = typeof cfg?.url === "string" ? cfg.url : undefined;
           if (options.includeRemote && remoteUrl) {
+            const hasHeaders = hasObjectEntries(cfg.headers);
             const nextCmd = [
               bin,
               ...binPrefix,
@@ -355,6 +436,11 @@ export function syncAgentConfigs(options: {
               action: "wrap",
               before: remoteUrl,
               after: nextCmd.join(" "),
+              ...(hasHeaders
+                ? {
+                    note: "Remote entry defines HTTP headers; configure authEnv in mcp-lockout.yaml (headers remain preserved on entry).",
+                  }
+                : {}),
             });
             cfg.type = "local";
             delete cfg.url;
@@ -412,7 +498,11 @@ export function syncAgentConfigs(options: {
       if (!fs.existsSync(backupPath)) {
         fs.copyFileSync(target.configPath, backupPath);
       }
-      fs.writeFileSync(target.configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+      writeFileAtomic(
+        target.configPath,
+        `${JSON.stringify(parsed, null, 2)}\n`,
+        getFileModeSafe(target.configPath),
+      );
     }
   }
 
@@ -431,7 +521,14 @@ export function unwrapAgentConfigs(options: {
     let parsed: Record<string, unknown>;
     try {
       parsed = JSON.parse(fs.readFileSync(target.configPath, "utf8")) as Record<string, unknown>;
-    } catch {
+    } catch (err) {
+      changes.push({
+        agentId: target.id,
+        configPath: target.configPath,
+        serverName: "*",
+        action: "skip-invalid-config",
+        note: `Invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      });
       continue;
     }
 
@@ -519,7 +616,11 @@ export function unwrapAgentConfigs(options: {
     }
 
     if (modified && options.apply) {
-      fs.writeFileSync(target.configPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+      writeFileAtomic(
+        target.configPath,
+        `${JSON.stringify(parsed, null, 2)}\n`,
+        getFileModeSafe(target.configPath),
+      );
     }
   }
 

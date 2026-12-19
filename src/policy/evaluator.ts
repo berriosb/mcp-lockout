@@ -115,9 +115,10 @@ export function isToolAllowedByList(toolName: string, policy: ServerPolicy): boo
 /**
  * Fail-closed tool classification:
  * 1. Explicit policy overrides (`blockedTools` > `mutatingTools` > `readOnlyTools`)
- * 2. MCP annotations (`destructiveHint: true` -> mutate; `readOnlyHint: true` -> read)
- * 3. Conservative verb heuristic (explicit mutating keywords always win; only clear read prefixes -> read)
- * 4. Unknown tools default to "mutate" (fail-closed!).
+ * 2. Destructive MCP annotation (`destructiveHint: true` -> mutate)
+ * 3. Conservative mutating keyword check (untrusted server `readOnlyHint: true` cannot disguise mutating names)
+ * 4. MCP `readOnlyHint: true` -> read (only when no mutating keyword matched)
+ * 5. Clear read verb prefixes -> read; unknown tools default to "mutate" (fail-closed!)
  */
 export function classifyTool(
   toolName: string,
@@ -137,14 +138,16 @@ export function classifyTool(
   if (toolDef?.annotations?.destructiveHint === true) {
     return "mutate";
   }
-  if (toolDef?.annotations?.readOnlyHint === true) {
-    return "read";
-  }
 
   const lower = toolName.toLowerCase();
   if (MUTATING_KEYWORDS.some((kw) => lower.includes(kw))) {
     return "mutate";
   }
+
+  if (toolDef?.annotations?.readOnlyHint === true) {
+    return "read";
+  }
+
   if (READ_VERB_PREFIXES.some((prefix) => lower.startsWith(prefix) || lower === prefix)) {
     return "read";
   }

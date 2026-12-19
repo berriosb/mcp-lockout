@@ -26,6 +26,7 @@ export {
 } from "./policy/plan-gate.js";
 export {
   HmacAuditLog,
+  getHmacKeyInfo,
   resolveActor,
   resolveOrCreateHmacKey,
   tailAuditLog,
@@ -33,6 +34,7 @@ export {
   type AuditEntry,
   type AuditStatus,
   type AuditVerifyResult,
+  type HmacKeySource,
 } from "./audit/hmac-log.js";
 export { checkSafePath, inspectPathArgs, type PathCheckResult } from "./security/paths.js";
 export {
@@ -45,12 +47,14 @@ export {
 export {
   buildUniversalPlanPreview,
   detectNativeDryRunParam,
+  stripSqlComments,
+  stripSqlCommentsAndLiterals,
   trySimulateFsDiff,
   trySimulateSqlPreview,
   type PreflightSimulation,
   type RiskLevel,
 } from "./simulators/preflight.js";
-export { StdioLockoutProxy, type StdioProxyOptions } from "./proxy/stdio-proxy.js";
+export { StdioLockoutProxy, truncateUtf8, type StdioProxyOptions } from "./proxy/stdio-proxy.js";
 export {
   buildStarterYaml,
   discoverServers,
@@ -83,6 +87,7 @@ export {
   parseSseJsonMessages,
   type JsonRpcRequest,
   type JsonRpcResponse,
+  type StreamableHttpBridgeOptions,
   type UpstreamBridge,
 } from "./proxy/upstream.js";
 

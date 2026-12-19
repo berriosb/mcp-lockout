@@ -7,9 +7,9 @@ import {
 } from "./policy/schema.js";
 import { PlanStore } from "./policy/plan-gate.js";
 import {
+  getHmacKeyInfo,
   HmacAuditLog,
   resolveActor,
-  resolveOrCreateHmacKey,
   tailAuditLog,
   verifyAuditLog,
 } from "./audit/hmac-log.js";
@@ -30,7 +30,8 @@ const HELP = `mcp-lockout — Industrial Lockout/Tagout (LOTO) proxy & multi-age
 
 Usage:
   mcp-lockout wrap [--config <file>] [--server <name>] [--readonly] -- <cmd> [args...]
-  mcp-lockout wrap --url <https://...> [--auth-env <ENV_VAR>] [--config <file>] [--server <name>] [--readonly]
+  mcp-lockout wrap --url <https://...> [--auth-env <ENV_VAR>] [--allow-insecure-http] [--config <file>] [--server <name>] [--readonly]
+  mcp-lockout doctor [--json] [--config <file>]
   mcp-lockout demo [--report <audit-report.html>]
   mcp-lockout watch [--config <file>]
   mcp-lockout init [--out mcp-lockout.yaml] [--apply]
@@ -43,11 +44,20 @@ Usage:
   mcp-lockout audit <verify|tail|report> [--limit 20] [--out <file.html>] [--config <file>]
   mcp-lockout status [--config <file>]
 
+Global Options:
+  --config <file>           Path to mcp-lockout.yaml (accepted before or after subcommand)
+
 Environment:
   MCP_LOCKOUT_READONLY=1    Deployment-level kill switch (blocks ALL mutations)
   MCP_LOCKOUT_HMAC_KEY      HMAC signing key for tamper-evident audit chain
   MCP_LOCKOUT_ACTOR         Override actor attribution in audit logs
 `;
+
+interface DoctorCheck {
+  id: string;
+  status: "pass" | "warn" | "fail";
+  message: string;
+}
 
 function parseFlagValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -59,13 +69,213 @@ function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
 }
 
+function extractGlobalConfig(rawArgv: string[]): { argv: string[]; globalConfig?: string } {
+  const sep = rawArgv.indexOf("--");
+  const head = sep === -1 ? rawArgv : rawArgv.slice(0, sep);
+  const tail = sep === -1 ? [] : rawArgv.slice(sep);
+
+  // Check for `--config <file>` placed before the subcommand
+  if (head[0] === "--config" && head.length >= 2) {
+    return {
+      globalConfig: head[1],
+      argv: [...head.slice(2), ...tail],
+    };
+  }
+  return { argv: rawArgv };
+}
+
+async function checkNodeSqliteAvailable(): Promise<boolean> {
+  try {
+    const modName = "node:sqlite";
+    const mod = (await import(modName)) as unknown as { DatabaseSync?: unknown };
+    return typeof mod.DatabaseSync === "function";
+  } catch {
+    return false;
+  }
+}
+
+async function runDoctor(configPath?: string, asJson = false): Promise<number> {
+  const checks: DoctorCheck[] = [];
+  const nodeMajor = Number(process.versions.node.split(".")[0] ?? "0");
+  const hasSqlite = await checkNodeSqliteAvailable();
+
+  checks.push({
+    id: "runtime.node",
+    status: nodeMajor >= 20 ? "pass" : "fail",
+    message: `Node.js ${process.versions.node} (${nodeMajor >= 20 ? "supported" : "requires >= 20"})`,
+  });
+  checks.push({
+    id: "simulator.node-sqlite",
+    status: hasSqlite ? "pass" : "warn",
+    message: hasSqlite
+      ? "Built-in node:sqlite available (Level 3c live BEGIN...ROLLBACK simulation enabled)"
+      : "node:sqlite unavailable on this Node version (Level 3b static SQL preview active; upgrade to Node >= 22 for live rollback counts)",
+  });
+
+  const resolvedConfigPath = configPath ? path.resolve(configPath) : path.resolve(process.cwd(), "mcp-lockout.yaml");
+  let config;
+  try {
+    config = loadConfigFile(configPath);
+    checks.push({
+      id: "policy.config",
+      status: fs.existsSync(resolvedConfigPath) ? "pass" : "warn",
+      message: fs.existsSync(resolvedConfigPath)
+        ? `Valid policy loaded from ${resolvedConfigPath} (mode=${config.mode})`
+        : `No ${resolvedConfigPath} found; using built-in fail-closed defaults (run \`mcp-lockout init --apply\`)`,
+    });
+  } catch (err) {
+    checks.push({
+      id: "policy.config",
+      status: "fail",
+      message: `Invalid policy file ${resolvedConfigPath}: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+
+  let effectiveMode = "lockout";
+  let auditEntries = 0;
+  let auditValid = true;
+  let keySource: "env" | "local-file" | "unknown" = "unknown";
+  let pinnedCount = 0;
+  let pendingCount = 0;
+  let unprotectedCount = 0;
+
+  if (config) {
+    const policy = resolveRuntimePolicy(config, "doctor");
+    effectiveMode = policy.effectiveMode;
+
+    try {
+      const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+      keySource = keyInfo.source;
+      checks.push({
+        id: "audit.hmac-key",
+        status: keyInfo.source === "env" ? "pass" : "warn",
+        message:
+          keyInfo.source === "env"
+            ? `HMAC key loaded from environment variable ${config.audit.hmacKeyEnv}`
+            : `HMAC key stored in local file (${path.join(policy.stateDir, "audit.key")}); set ${config.audit.hmacKeyEnv} for stronger tamper-evidence`,
+      });
+
+      const verifyRes = verifyAuditLog(policy.auditPath, keyInfo.key);
+      auditEntries = verifyRes.entries;
+      auditValid = verifyRes.valid;
+      checks.push({
+        id: "audit.chain",
+        status: verifyRes.valid ? "pass" : "fail",
+        message: verifyRes.valid
+          ? `HMAC audit chain OK (${verifyRes.entries} entries in ${policy.auditPath})`
+          : `HMAC audit chain TAMPERED at seq #${verifyRes.brokenAtSeq ?? "?"}: ${verifyRes.reason}`,
+      });
+    } catch (err) {
+      checks.push({
+        id: "audit.chain",
+        status: "fail",
+        message: `Audit check failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+
+    try {
+      const pins = new SchemaPinStore(policy.stateDir).listPins();
+      pinnedCount = Object.values(pins).reduce((acc, s) => acc + Object.keys(s).length, 0);
+      checks.push({
+        id: "security.pins",
+        status: "pass",
+        message: `Schema lock store healthy (${pinnedCount} pinned tool schema(s))`,
+      });
+    } catch (err) {
+      checks.push({
+        id: "security.pins",
+        status: "fail",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+
+    try {
+      const planStore = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
+      pendingCount = planStore.list(["pending"]).length;
+      const approvedCount = planStore.list(["approved"]).length;
+      checks.push({
+        id: "policy.plans",
+        status: "pass",
+        message: `Plans store healthy (${pendingCount} pending, ${approvedCount} approved)`,
+      });
+    } catch (err) {
+      checks.push({
+        id: "policy.plans",
+        status: "fail",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  const targets = getDefaultAgentTargets();
+  const warnings: string[] = [];
+  const discovered = discoverServers(targets, warnings);
+  const unprotected = discovered.filter((s) => !s.alreadyWrapped);
+  unprotectedCount = unprotected.length;
+
+  for (const w of warnings) {
+    checks.push({ id: "agents.parse", status: "warn", message: w });
+  }
+
+  checks.push({
+    id: "agents.coverage",
+    status: unprotected.length === 0 ? "pass" : "warn",
+    message:
+      discovered.length === 0
+        ? "No local MCP agent entries discovered on this machine"
+        : unprotected.length === 0
+          ? `All ${discovered.length} discovered MCP server(s) are wrapped by mcp-lockout`
+          : `${unprotected.length} of ${discovered.length} discovered MCP server(s) are unprotected (${unprotected.map((u) => `${u.agentId}:${u.serverName}`).join(", ")})`,
+  });
+
+  const failed = checks.filter((c) => c.status === "fail").length;
+  const warned = checks.filter((c) => c.status === "warn").length;
+  const overall = failed > 0 ? "fail" : warned > 0 ? "warn" : "pass";
+
+  if (asJson) {
+    process.stdout.write(
+      `${JSON.stringify(
+        {
+          overall,
+          effectiveMode,
+          hmacKeySource: keySource,
+          auditChainValid: auditValid,
+          auditEntries,
+          pinnedToolSchemas: pinnedCount,
+          pendingPlans: pendingCount,
+          unprotectedMcpServers: unprotectedCount,
+          checks,
+        },
+        null,
+        2,
+      )}\n`,
+    );
+  } else {
+    process.stdout.write(`mcp-lockout doctor — overall: ${overall.toUpperCase()}\n`);
+    for (const c of checks) {
+      const badge = c.status === "pass" ? "[PASS]" : c.status === "warn" ? "[WARN]" : "[FAIL]";
+      process.stdout.write(`  ${badge} ${c.id}: ${c.message}\n`);
+    }
+  }
+  return failed > 0 ? 1 : 0;
+}
+
 async function main(): Promise<void> {
-  const argv = process.argv.slice(2);
+  const { argv, globalConfig } = extractGlobalConfig(process.argv.slice(2));
   const cmd = argv[0];
 
   if (!cmd || cmd === "-h" || cmd === "--help") {
     process.stdout.write(HELP);
     process.exit(0);
+  }
+
+  if (cmd === "doctor") {
+    const subArgs = argv.slice(1);
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
+    const asJson = hasFlag(subArgs, "--json");
+    const code = await runDoctor(configPath, asJson);
+    if (code !== 0) process.exit(code);
+    return;
   }
 
   if (cmd === "demo") {
@@ -75,7 +285,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "watch") {
-    const configPath = parseFlagValue(argv.slice(1), "--config");
+    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "watch");
     await runWatchConsole(policy);
@@ -87,7 +297,8 @@ async function main(): Promise<void> {
     const ownArgs = sep === -1 ? argv.slice(1) : argv.slice(1, sep);
     const upstreamUrl = parseFlagValue(ownArgs, "--url");
     const authEnv = parseFlagValue(ownArgs, "--auth-env");
-    const configPath = parseFlagValue(ownArgs, "--config");
+    const allowInsecureHttp = hasFlag(ownArgs, "--allow-insecure-http");
+    const configPath = parseFlagValue(ownArgs, "--config") ?? globalConfig;
     const readonlyFlag = hasFlag(ownArgs, "--readonly");
 
     if (upstreamUrl) {
@@ -104,6 +315,7 @@ async function main(): Promise<void> {
         policy,
         upstreamUrl,
         upstreamAuthEnv: authEnv,
+        allowInsecureHttp,
       });
       const exitCode = await proxy.start();
       process.exit(exitCode);
@@ -136,8 +348,13 @@ async function main(): Promise<void> {
     const outPath = path.resolve(parseFlagValue(subArgs, "--out") ?? "mcp-lockout.yaml");
     const apply = hasFlag(subArgs, "--apply");
     const targets = getDefaultAgentTargets();
-    const discovered = discoverServers(targets);
+    const warnings: string[] = [];
+    const discovered = discoverServers(targets, warnings);
     const yamlText = buildStarterYaml(discovered);
+
+    for (const w of warnings) {
+      process.stderr.write(`[WARN] ${w}\n`);
+    }
 
     if (!apply) {
       process.stdout.write(
@@ -155,10 +372,17 @@ async function main(): Promise<void> {
 
   if (cmd === "sync") {
     const subArgs = argv.slice(1);
-    const configPath = parseFlagValue(subArgs, "--config") ?? "mcp-lockout.yaml";
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig ?? "mcp-lockout.yaml";
     const bin = parseFlagValue(subArgs, "--bin") ?? "npx";
     const includeRemote = hasFlag(subArgs, "--include-remote");
     const apply = hasFlag(subArgs, "--apply");
+
+    if (apply && !fs.existsSync(path.resolve(configPath))) {
+      process.stderr.write(
+        `[WARN] Policy file "${path.resolve(configPath)}" does not exist yet. Wrapped servers will run with built-in fail-closed defaults until you run \`mcp-lockout init --apply\`.\n`,
+      );
+    }
+
     const targets = getDefaultAgentTargets();
     const changes = syncAgentConfigs({
       targets,
@@ -178,6 +402,7 @@ async function main(): Promise<void> {
       process.stdout.write(`${modeTag} ${c.agentId} :: ${c.serverName} -> ${c.action}\n`);
       if (c.before) process.stdout.write(`  - before: ${c.before}\n`);
       if (c.after) process.stdout.write(`  + after:  ${c.after}\n`);
+      if (c.note) process.stdout.write(`  ! note:   ${c.note}\n`);
     }
     if (!apply) {
       process.stdout.write("\nNo files modified. Re-run with `--apply` to wrap agent configs (backups saved as *.lockout.bak).\n");
@@ -196,8 +421,9 @@ async function main(): Promise<void> {
       return;
     }
     for (const c of changes) {
-      process.stdout.write(`${modeTag} ${c.agentId} :: ${c.serverName} -> restored\n`);
+      process.stdout.write(`${modeTag} ${c.agentId} :: ${c.serverName} -> ${c.action}\n`);
       if (c.after) process.stdout.write(`  + ${c.after}\n`);
+      if (c.note) process.stdout.write(`  ! note: ${c.note}\n`);
     }
     if (!apply) {
       process.stdout.write("\nNo files modified. Re-run with `--apply` to restore original agent configs.\n");
@@ -208,7 +434,7 @@ async function main(): Promise<void> {
   if (cmd === "pin") {
     const sub = argv[1];
     const subArgs = argv.slice(2);
-    const configPath = parseFlagValue(subArgs, "--config");
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "cli");
     const pinStore = new SchemaPinStore(policy.stateDir);
@@ -246,7 +472,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "pending") {
-    const configPath = parseFlagValue(argv.slice(1), "--config");
+    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "cli");
     const store = new PlanStore({
@@ -273,7 +499,7 @@ async function main(): Promise<void> {
       process.stderr.write(`Usage: mcp-lockout ${cmd} <plan-hash-prefix>\n`);
       process.exit(2);
     }
-    const configPath = parseFlagValue(argv.slice(2), "--config");
+    const configPath = parseFlagValue(argv.slice(2), "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "cli");
     const store = new PlanStore({
@@ -318,15 +544,17 @@ async function main(): Promise<void> {
   if (cmd === "audit") {
     const sub = argv[1];
     const subArgs = argv.slice(2);
-    const configPath = parseFlagValue(subArgs, "--config");
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "cli");
 
     if (sub === "verify") {
-      const key = resolveOrCreateHmacKey(policy.stateDir, config.audit.hmacKeyEnv);
-      const res = verifyAuditLog(policy.auditPath, key);
+      const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+      const res = verifyAuditLog(policy.auditPath, keyInfo.key);
       if (res.valid) {
-        process.stdout.write(`AUDIT CHAIN OK (${res.entries} entries verified in ${policy.auditPath})\n`);
+        process.stdout.write(
+          `AUDIT CHAIN OK (${res.entries} entries verified in ${policy.auditPath}, keySource=${keyInfo.source})\n`,
+        );
         return;
       }
       process.stderr.write(`AUDIT CHAIN TAMPERED: ${res.reason}\n`);
@@ -352,9 +580,11 @@ async function main(): Promise<void> {
 
     if (sub === "report") {
       const outPath = parseFlagValue(subArgs, "--out") ?? "mcp-lockout-audit.html";
-      const key = resolveOrCreateHmacKey(policy.stateDir, config.audit.hmacKeyEnv);
-      const verifyResult = verifyAuditLog(policy.auditPath, key);
+      const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+      const verifyResult = verifyAuditLog(policy.auditPath, keyInfo.key);
       const entries = tailAuditLog(policy.auditPath, 5000);
+      const truncatedFromTotal =
+        verifyResult.entries > entries.length ? verifyResult.entries : undefined;
       const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
       const pins = new SchemaPinStore(policy.stateDir).listPins();
       const abs = writeAuditReport(outPath, {
@@ -362,11 +592,18 @@ async function main(): Promise<void> {
         auditPath: policy.auditPath,
         workspaceRoot: policy.workspaceRoot,
         effectiveMode: policy.effectiveMode,
+        hmacKeySource: keyInfo.source,
+        truncatedFromTotal,
         verifyResult,
         entries,
         pendingPlans: store.list(["pending"]),
         pins,
       });
+      if (truncatedFromTotal) {
+        process.stderr.write(
+          `[WARN] Audit log has ${truncatedFromTotal} total entries; dossier shows latest ${entries.length}.\n`,
+        );
+      }
       process.stdout.write(`Audit dossier written to ${abs} (${entries.length} events, chain=${verifyResult.valid ? "VALID" : "TAMPERED"})\n`);
       return;
     }
@@ -376,16 +613,17 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "status") {
-    const configPath = parseFlagValue(argv.slice(1), "--config");
+    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
     const policy = resolveRuntimePolicy(config, "default");
-    const key = resolveOrCreateHmacKey(policy.stateDir, config.audit.hmacKeyEnv);
-    const auditRes = verifyAuditLog(policy.auditPath, key);
+    const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+    const auditRes = verifyAuditLog(policy.auditPath, keyInfo.key);
     const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
     const pins = new SchemaPinStore(policy.stateDir).listPins();
     const totalPins = Object.values(pins).reduce((acc, s) => acc + Object.keys(s).length, 0);
     const targets = getDefaultAgentTargets();
-    const discovered = discoverServers(targets);
+    const warnings: string[] = [];
+    const discovered = discoverServers(targets, warnings);
 
     process.stdout.write(
       JSON.stringify(
@@ -395,6 +633,7 @@ async function main(): Promise<void> {
           workspaceRoot: policy.workspaceRoot,
           auditPath: policy.auditPath,
           auditFailClosed: config.audit.failClosed,
+          hmacKeySource: keyInfo.source,
           auditChainValid: auditRes.valid,
           auditEntries: auditRes.entries,
           pinnedToolSchemas: totalPins,
@@ -402,6 +641,7 @@ async function main(): Promise<void> {
           approvedPlans: store.list(["approved"]).length,
           detectedAgentConfigs: targets.filter((t) => t.exists).map((t) => ({ id: t.id, path: t.configPath })),
           discoveredMcpServers: discovered.length,
+          ...(warnings.length > 0 ? { configWarnings: warnings } : {}),
         },
         null,
         2,

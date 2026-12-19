@@ -1,9 +1,9 @@
-import { createHmac, randomBytes } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { canonicalJson } from "../utils/canonical.js";
-import { withFileLock } from "../utils/file-lock.js";
+import { withFileLock, writeFileAtomic } from "../utils/file-lock.js";
 import { redactValue } from "../security/redactor.js";
 
 export type AuditStatus =
@@ -47,6 +47,8 @@ export interface AuditVerifyResult {
   reason?: string;
 }
 
+export type HmacKeySource = "env" | "local-file";
+
 const GENESIS_HMAC = "GENESIS";
 
 export function resolveActor(): string {
@@ -59,20 +61,27 @@ export function resolveActor(): string {
   }
 }
 
-export function resolveOrCreateHmacKey(stateDir: string, envVarName: string): string {
+export function getHmacKeyInfo(stateDir: string, envVarName: string): {
+  key: string;
+  source: HmacKeySource;
+} {
   const fromEnv = process.env[envVarName]?.trim();
-  if (fromEnv) return fromEnv;
+  if (fromEnv) return { key: fromEnv, source: "env" };
 
   const keyFile = path.join(stateDir, "audit.key");
-  return withFileLock(keyFile, () => {
+  const key = withFileLock(keyFile, () => {
     if (fs.existsSync(keyFile)) {
       return fs.readFileSync(keyFile, "utf8").trim();
     }
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const generated = randomBytes(32).toString("hex");
-    fs.writeFileSync(keyFile, `${generated}\n`, { encoding: "utf8", mode: 0o600 });
+    writeFileAtomic(keyFile, `${generated}\n`, 0o600);
     return generated;
   });
+  return { key, source: "local-file" };
+}
+
+export function resolveOrCreateHmacKey(stateDir: string, envVarName: string): string {
+  return getHmacKeyInfo(stateDir, envVarName).key;
 }
 
 function computeEntryHmac(
@@ -85,9 +94,51 @@ function computeEntryHmac(
     .digest("hex");
 }
 
+function safeHexEqual(a: string, b: string): boolean {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Reads only the final non-empty line of a potentially large JSONL file in O(1) memory/IO.
+ */
+function readLastJsonLine(filePath: string): string | null {
+  const stat = fs.statSync(filePath);
+  if (stat.size === 0) return null;
+
+  const chunkSize = 64 * 1024;
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let pos = stat.size;
+    let tail = "";
+    while (pos > 0) {
+      const readLen = Math.min(chunkSize, pos);
+      pos -= readLen;
+      const buf = Buffer.alloc(readLen);
+      fs.readSync(fd, buf, 0, readLen, pos);
+      tail = buf.toString("utf8") + tail;
+      const trimmed = tail.replace(/\r?\n+$/, "");
+      const lastNewline = trimmed.lastIndexOf("\n");
+      if (lastNewline !== -1) {
+        return trimmed.slice(lastNewline + 1);
+      }
+      if (pos === 0) {
+        return trimmed.length > 0 ? trimmed : null;
+      }
+    }
+    return null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export class HmacAuditLog {
   private readonly logPath: string;
   private readonly key: string;
+  readonly keySource: HmacKeySource;
   private readonly failClosed: boolean;
   private readonly extraRedactKeys: readonly string[];
 
@@ -101,20 +152,19 @@ export class HmacAuditLog {
     this.logPath = options.logPath;
     this.failClosed = options.failClosed;
     this.extraRedactKeys = options.extraRedactKeys ?? [];
-    this.key = resolveOrCreateHmacKey(options.stateDir, options.hmacKeyEnv);
+    const info = getHmacKeyInfo(options.stateDir, options.hmacKeyEnv);
+    this.key = info.key;
+    this.keySource = info.source;
   }
 
   private readLastLink(): { seq: number; prevHmac: string } {
     if (!fs.existsSync(this.logPath)) {
       return { seq: 0, prevHmac: GENESIS_HMAC };
     }
-    const raw = fs.readFileSync(this.logPath, "utf8").trim();
-    if (!raw) {
+    const lastLine = readLastJsonLine(this.logPath);
+    if (!lastLine) {
       return { seq: 0, prevHmac: GENESIS_HMAC };
     }
-    const lines = raw.split("\n");
-    const lastLine = lines[lines.length - 1];
-    if (!lastLine) return { seq: 0, prevHmac: GENESIS_HMAC };
     const last = JSON.parse(lastLine) as AuditEntry;
     return { seq: last.seq, prevHmac: last.hmac };
   }
@@ -183,7 +233,7 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
   if (!raw) {
     return { valid: true, entries: 0 };
   }
-  const lines = raw.split("\n");
+  const lines = raw.split(/\r?\n/);
   let expectedPrev = GENESIS_HMAC;
   let expectedSeq = 1;
 
@@ -217,7 +267,7 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
     }
     const { hmac, ...body } = parsed;
     const expectedHmac = computeEntryHmac(key, expectedPrev, body);
-    if (hmac !== expectedHmac) {
+    if (!safeHexEqual(hmac, expectedHmac)) {
       return {
         valid: false,
         entries: lines.length,
@@ -236,6 +286,6 @@ export function tailAuditLog(logPath: string, limit = 20): AuditEntry[] {
   if (!fs.existsSync(logPath)) return [];
   const raw = fs.readFileSync(logPath, "utf8").trim();
   if (!raw) return [];
-  const lines = raw.split("\n");
+  const lines = raw.split(/\r?\n/);
   return lines.slice(-limit).map((l) => JSON.parse(l) as AuditEntry);
 }

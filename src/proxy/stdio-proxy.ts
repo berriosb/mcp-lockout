@@ -34,6 +34,17 @@ interface PendingCall {
 
 const HEALTH_TOOL_NAME = "lockout_health";
 
+export function truncateUtf8(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  // Walk back over UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte character
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return `${buf.subarray(0, end).toString("utf8")}\n... [truncated by mcp-lockout maxOutputBytes=${maxBytes}]`;
+}
+
 export interface StdioProxyOptions {
   policy: ResolvedRuntimePolicy;
   upstreamCommand?: string;
@@ -42,6 +53,8 @@ export interface StdioProxyOptions {
   upstreamUrl?: string;
   upstreamAuthEnv?: string;
   upstreamHeaders?: Record<string, string>;
+  allowInsecureHttp?: boolean;
+  upstreamTimeoutMs?: number;
   elicitationTimeoutMs?: number;
   input?: NodeJS.ReadableStream;
   output?: NodeJS.WritableStream;
@@ -54,12 +67,14 @@ export class StdioLockoutProxy {
   private readonly plans: PlanStore;
   private readonly pins: SchemaPinStore;
   private readonly bridge: UpstreamBridge;
+  private readonly upstreamTimeoutMs: number;
   private readonly elicitationTimeoutMs: number;
   private readonly input: NodeJS.ReadableStream;
   private readonly output: NodeJS.WritableStream;
   private readonly errOutput: NodeJS.WritableStream;
 
   private clientLabel = "unknown-client";
+  private clientInitialized = false;
   private clientSupportsElicitation = false;
   private protocolVersion = "2025-11-25";
   private toolCatalog = new Map<string, McpToolDefinition>();
@@ -73,6 +88,7 @@ export class StdioLockoutProxy {
 
   constructor(options: StdioProxyOptions) {
     this.policy = options.policy;
+    this.upstreamTimeoutMs = options.upstreamTimeoutMs ?? 30_000;
     this.elicitationTimeoutMs = options.elicitationTimeoutMs ?? 60_000;
     this.input = options.input ?? process.stdin;
     this.output = options.output ?? process.stdout;
@@ -84,6 +100,10 @@ export class StdioLockoutProxy {
         remoteUrl,
         options.upstreamAuthEnv ?? this.policy.server.authEnv,
         options.upstreamHeaders,
+        {
+          allowInsecureHttp: options.allowInsecureHttp,
+          timeoutMs: this.upstreamTimeoutMs,
+        },
       );
     } else if (options.upstreamCommand) {
       this.bridge = new StdioUpstreamBridge(
@@ -111,15 +131,25 @@ export class StdioLockoutProxy {
     this.pins = new SchemaPinStore(this.policy.stateDir);
   }
 
+  private rejectAllPending(reason: string): void {
+    const err = new Error(reason);
+    for (const [, pending] of this.pendingUpstream) {
+      pending.reject(err);
+    }
+    this.pendingUpstream.clear();
+    for (const [, pending] of this.pendingClientRequests) {
+      pending.reject(err);
+    }
+    this.pendingClientRequests.clear();
+    this.clientInterceptedIds.clear();
+  }
+
   start(): Promise<number> {
     return new Promise((resolve) => {
       this.bridge.start(
         (msg) => this.handleUpstreamMessage(msg),
         (code) => {
-          for (const [, pending] of this.pendingUpstream) {
-            pending.reject(new Error(`Upstream bridge exited (code ${code})`));
-          }
-          this.pendingUpstream.clear();
+          this.rejectAllPending(`Upstream bridge exited (code ${code})`);
           resolve(code);
         },
       );
@@ -132,12 +162,14 @@ export class StdioLockoutProxy {
       });
 
       clientRl.on("close", () => {
+        this.rejectAllPending("Client disconnected");
         this.bridge.stop();
       });
     });
   }
 
   stop(): void {
+    this.rejectAllPending("Proxy stopped");
     this.bridge.stop();
   }
 
@@ -156,7 +188,22 @@ export class StdioLockoutProxy {
   private callUpstreamInternal(method: string, params?: Record<string, unknown>): Promise<JsonRpcResponse> {
     const internalId = `__lockout_${this.internalIdCounter++}`;
     return new Promise((resolve, reject) => {
-      this.pendingUpstream.set(internalId, { resolve, reject });
+      const timer = setTimeout(() => {
+        this.pendingUpstream.delete(internalId);
+        reject(new Error(`Upstream "${method}" timed out after ${this.upstreamTimeoutMs}ms`));
+      }, this.upstreamTimeoutMs);
+      timer.unref();
+
+      this.pendingUpstream.set(internalId, {
+        resolve: (res) => {
+          clearTimeout(timer);
+          resolve(res);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       void this.bridge
         .send({
           jsonrpc: "2.0",
@@ -165,6 +212,7 @@ export class StdioLockoutProxy {
           ...(params ? { params } : {}),
         })
         .catch((err) => {
+          clearTimeout(timer);
           this.pendingUpstream.delete(internalId);
           reject(err instanceof Error ? err : new Error(String(err)));
         });
@@ -181,6 +229,7 @@ export class StdioLockoutProxy {
         this.pendingClientRequests.delete(reqId);
         reject(new Error(`MCP Elicitation timed out after ${this.elicitationTimeoutMs}ms`));
       }, this.elicitationTimeoutMs);
+      timer.unref();
 
       this.pendingClientRequests.set(reqId, {
         resolve: (res) => {
@@ -238,6 +287,10 @@ export class StdioLockoutProxy {
   }
 
   private handleUpstreamMessage(msg: Record<string, unknown>): void {
+    if (msg.method === "notifications/tools/list_changed") {
+      this.catalogLoaded = false;
+    }
+
     const id = msg.id;
     if (typeof id === "string" && this.pendingUpstream.has(id)) {
       const pending = this.pendingUpstream.get(id)!;
@@ -252,8 +305,19 @@ export class StdioLockoutProxy {
       this.clientInterceptedIds.delete(idKey);
       if (intercepted.method === "tools/list" && msg.result && typeof msg.result === "object") {
         const res = msg.result as { tools?: McpToolDefinition[]; [k: string]: unknown };
-        const filtered = this.filterAndRegisterTools(res.tools ?? []);
-        this.writeClient({ ...msg, id: intercepted.originalId, result: { ...res, tools: filtered } });
+        try {
+          const filtered = this.filterAndRegisterTools(res.tools ?? []);
+          this.writeClient({ ...msg, id: intercepted.originalId, result: { ...res, tools: filtered } });
+        } catch (err) {
+          this.writeClient({
+            jsonrpc: "2.0",
+            id: intercepted.originalId,
+            error: {
+              code: -32000,
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
         return;
       }
     }
@@ -330,7 +394,7 @@ export class StdioLockoutProxy {
       visible.push({
         name: HEALTH_TOOL_NAME,
         description:
-          "Read-only security posture report for mcp-lockout (effective mode, transport, elicitation support, workspace boundary, schema pins, pending plans, HMAC audit chain integrity).",
+          "Read-only security posture report for mcp-lockout (effective mode, transport, elicitation support, workspace boundary, HMAC key source, schema pins, pending plans, HMAC audit chain integrity).",
         inputSchema: { type: "object", properties: {} },
         annotations: { readOnlyHint: true, destructiveHint: false },
       });
@@ -345,25 +409,31 @@ export class StdioLockoutProxy {
       const res = await this.callUpstreamInternal("tools/list");
       const tools = (res.result as { tools?: McpToolDefinition[] } | undefined)?.tools ?? [];
       this.filterAndRegisterTools(tools);
-    } catch {
+    } catch (err) {
+      this.errOutput.write(
+        `[mcp-lockout] Catalog refresh warning: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
       // Fail-closed: unknown tools default to mutate
     }
   }
 
-  private captureClientMetadata(params?: Record<string, unknown>): void {
+  private captureClientMetadata(params?: Record<string, unknown>, fromMeta = false): void {
     if (!params) return;
-    const clientInfo = params.clientInfo as { name?: string; version?: string } | undefined;
-    if (clientInfo?.name) {
-      this.clientLabel = clientInfo.version
-        ? `${clientInfo.name}@${clientInfo.version}`
-        : clientInfo.name;
-    }
-    if (typeof params.protocolVersion === "string") {
-      this.protocolVersion = params.protocolVersion;
+    if (!fromMeta || !this.clientInitialized) {
+      const clientInfo = params.clientInfo as { name?: string; version?: string } | undefined;
+      if (clientInfo?.name) {
+        this.clientLabel = clientInfo.version
+          ? `${clientInfo.name}@${clientInfo.version}`
+          : clientInfo.name;
+      }
+      if (typeof params.protocolVersion === "string" && params.protocolVersion.trim()) {
+        this.protocolVersion = params.protocolVersion.trim();
+        this.bridge.setProtocolVersion?.(this.protocolVersion);
+      }
     }
     const caps = params.capabilities as Record<string, unknown> | undefined;
-    if (caps && caps.elicitation !== undefined && caps.elicitation !== false) {
-      this.clientSupportsElicitation = true;
+    if (caps && "elicitation" in caps) {
+      this.clientSupportsElicitation = caps.elicitation !== undefined && caps.elicitation !== false && caps.elicitation !== null;
     }
   }
 
@@ -392,7 +462,8 @@ export class StdioLockoutProxy {
 
     // Support both legacy `initialize` (2025-11-25) and stateless `server/discover` (2026-07-28)
     if (req.method === "initialize" || req.method === "server/discover") {
-      this.captureClientMetadata(req.params);
+      this.captureClientMetadata(req.params, false);
+      this.clientInitialized = true;
       this.sendUpstream(raw);
       return;
     }
@@ -400,7 +471,7 @@ export class StdioLockoutProxy {
     // 2026-07-28 stateless clients may declare capabilities in _meta on every request
     const meta = req.params?._meta as Record<string, unknown> | undefined;
     if (meta) {
-      this.captureClientMetadata(meta);
+      this.captureClientMetadata(meta, true);
     }
 
     if (req.method === "tools/list" && req.id !== undefined) {
@@ -424,10 +495,7 @@ export class StdioLockoutProxy {
   ): void {
     const rawText = JSON.stringify(payload, null, 2);
     const maxBytes = this.policy.config.maxOutputBytes;
-    const text =
-      Buffer.byteLength(rawText, "utf8") > maxBytes
-        ? `${rawText.slice(0, maxBytes)}\n... [truncated by mcp-lockout maxOutputBytes=${maxBytes}]`
-        : rawText;
+    const text = truncateUtf8(rawText, maxBytes);
     this.writeClient({
       jsonrpc: "2.0",
       id,
@@ -445,6 +513,32 @@ export class StdioLockoutProxy {
     return this.clientSupportsElicitation;
   }
 
+  private async callAndForwardTool(
+    id: string | number | null,
+    toolName: string,
+    callArgs: Record<string, unknown>,
+    onErrorAudit?: () => void,
+  ): Promise<void> {
+    try {
+      const res = await this.callUpstreamInternal("tools/call", {
+        name: toolName,
+        arguments: callArgs,
+      });
+      this.forwardSanitizedResponse(id, res);
+    } catch (err) {
+      onErrorAudit?.();
+      this.buildToolResult(
+        id,
+        {
+          lockout: "UPSTREAM_ERROR",
+          tool: toolName,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        true,
+      );
+    }
+  }
+
   private async handleToolCall(req: JsonRpcRequest): Promise<void> {
     const id = req.id ?? null;
     const params = req.params ?? {};
@@ -456,11 +550,24 @@ export class StdioLockoutProxy {
 
     if (toolName === HEALTH_TOOL_NAME && this.policy.config.exposeHealthTool) {
       const auditStatus = this.audit.verify();
-      const pendingCount = this.plans.list(["pending"]).length;
-      const approvedCount = this.plans.list(["approved"]).length;
-      const serverPins = this.pins.listPins()[this.policy.serverName] ?? {};
+      let pendingCount = 0;
+      let approvedCount = 0;
+      let pinnedCount = 0;
+      const storeErrors: string[] = [];
+      try {
+        pendingCount = this.plans.list(["pending"]).length;
+        approvedCount = this.plans.list(["approved"]).length;
+      } catch (err) {
+        storeErrors.push(err instanceof Error ? err.message : String(err));
+      }
+      try {
+        const serverPins = this.pins.listPins()[this.policy.serverName] ?? {};
+        pinnedCount = Object.keys(serverPins).length;
+      } catch (err) {
+        storeErrors.push(err instanceof Error ? err.message : String(err));
+      }
       this.buildToolResult(id, {
-        status: "ok",
+        status: storeErrors.length === 0 ? "ok" : "degraded",
         server: this.policy.serverName,
         transport: this.bridge.transportKind,
         protocolVersion: this.protocolVersion,
@@ -470,18 +577,24 @@ export class StdioLockoutProxy {
         deploymentReadonly: this.policy.deploymentReadonly,
         workspaceRoot: this.policy.workspaceRoot,
         auditFailClosed: this.policy.config.audit.failClosed,
+        hmacKeySource: this.audit.keySource,
         auditChainValid: auditStatus.valid,
         auditEntries: auditStatus.entries,
-        pinnedTools: Object.keys(serverPins).length,
+        pinnedTools: pinnedCount,
         quarantinedTools: Array.from(this.quarantinedTools.keys()),
         pendingPlans: pendingCount,
         approvedPlans: approvedCount,
         simulators: this.policy.server.simulators,
+        ...(storeErrors.length > 0 ? { storeErrors } : {}),
       });
       return;
     }
 
     await this.ensureCatalogLoaded();
+    if (this.catalogLoaded && !this.toolCatalog.has(toolName)) {
+      this.catalogLoaded = false;
+      await this.ensureCatalogLoaded();
+    }
 
     // 0. Quarantined by rug-pull / tool-poisoning guard
     if (this.quarantinedTools.has(toolName)) {
@@ -559,7 +672,8 @@ export class StdioLockoutProxy {
         }
         this.forwardSanitizedResponse(id, res);
       } catch (err) {
-        this.buildToolResult(id, { lockout: "UPSTREAM_ERROR", message: err instanceof Error ? err.message : String(err) }, true);
+        this.recordAuditSafe(id, { tool: toolName, effect: "read", status: "upstream_error", reason: err instanceof Error ? err.message : String(err), args });
+        this.buildToolResult(id, { lockout: "UPSTREAM_ERROR", tool: toolName, message: err instanceof Error ? err.message : String(err) }, true);
       }
       return;
     }
@@ -619,11 +733,7 @@ export class StdioLockoutProxy {
       if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "permissive_execute", args })) {
         return;
       }
-      const res = await this.callUpstreamInternal("tools/call", {
-        name: toolName,
-        arguments: stripMetaArgs(args),
-      });
-      this.forwardSanitizedResponse(id, res);
+      await this.callAndForwardTool(id, toolName, stripMetaArgs(args));
       return;
     }
 
@@ -644,16 +754,27 @@ export class StdioLockoutProxy {
       ) {
         return;
       }
-      const dryRes = await this.callUpstreamInternal("tools/call", {
-        name: toolName,
-        arguments: cleanArgs,
-      });
-      this.forwardSanitizedResponse(id, dryRes);
+      await this.callAndForwardTool(id, toolName, cleanArgs);
       return;
     }
 
     // 8. LOCKOUT mode: check existing out-of-band human approval
-    const approval = this.plans.tryConsumeApproval(this.policy.serverName, toolName, args);
+    let approval: ReturnType<PlanStore["tryConsumeApproval"]>;
+    try {
+      approval = this.plans.tryConsumeApproval(this.policy.serverName, toolName, args);
+    } catch (err) {
+      this.buildToolResult(
+        id,
+        {
+          lockout: "LOCKOUT_STORE_ERROR",
+          tool: toolName,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        true,
+      );
+      return;
+    }
+
     if (approval.tampered) {
       if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_tamper", reason: approval.reason, args })) {
         return;
@@ -675,11 +796,21 @@ export class StdioLockoutProxy {
       ) {
         return;
       }
-      const res = await this.callUpstreamInternal("tools/call", {
-        name: toolName,
-        arguments: cleanArgs,
+      await this.callAndForwardTool(id, toolName, cleanArgs, () => {
+        try {
+          this.audit.record({
+            client: this.clientLabel,
+            server: this.policy.serverName,
+            tool: toolName,
+            effect: "mutate",
+            status: "upstream_error",
+            planHash: approval.plan?.planHash,
+            reason: "Upstream call failed after approval release.",
+          });
+        } catch {
+          // Already returning UPSTREAM_ERROR to client; avoid emitting duplicate JSON-RPC responses
+        }
       });
-      this.forwardSanitizedResponse(id, res);
       return;
     }
 
@@ -706,33 +837,60 @@ export class StdioLockoutProxy {
 
     if (!sim && nativeDryRunParam) {
       const dryArgs = { ...cleanArgs, [nativeDryRunParam]: true };
-      const dryRes = await this.callUpstreamInternal("tools/call", {
-        name: toolName,
-        arguments: dryArgs,
-      });
-      sim = {
-        level: 2,
-        adapter: "schema-dryrun",
-        risk: toolDef?.annotations?.destructiveHint ? "HIGH" : "MEDIUM",
-        summary: `Forced native "${nativeDryRunParam}=true" dry-run on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
-        details: {
-          injectedParam: nativeDryRunParam,
-          nativeDryRunResult: dryRes.result ?? dryRes.error,
-        },
-      };
+      try {
+        const dryRes = await this.callUpstreamInternal("tools/call", {
+          name: toolName,
+          arguments: dryArgs,
+        });
+        sim = {
+          level: 2,
+          adapter: "schema-dryrun",
+          risk: toolDef?.annotations?.destructiveHint ? "HIGH" : "MEDIUM",
+          summary: `Forced native "${nativeDryRunParam}=true" dry-run on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
+          details: {
+            injectedParam: nativeDryRunParam,
+            nativeDryRunResult: dryRes.result ?? dryRes.error,
+          },
+        };
+      } catch (err) {
+        sim = {
+          level: 2,
+          adapter: "schema-dryrun",
+          risk: "HIGH",
+          summary: `Native "${nativeDryRunParam}=true" dry-run failed on "${this.policy.serverName}.${toolName}". Real execution remains locked.`,
+          details: {
+            injectedParam: nativeDryRunParam,
+            nativeDryRunError: err instanceof Error ? err.message : String(err),
+          },
+        };
+      }
     }
 
     if (!sim) {
       sim = buildUniversalPlanPreview(this.policy.serverName, toolName, argsRedacted, toolDef);
     }
 
-    const plan = this.plans.registerPending({
-      server: this.policy.serverName,
-      tool: toolName,
-      args: cleanArgs,
-      risk: sim.risk,
-      summary: sim.summary,
-    });
+    let plan: ReturnType<PlanStore["registerPending"]>;
+    try {
+      plan = this.plans.registerPending({
+        server: this.policy.serverName,
+        tool: toolName,
+        args: cleanArgs,
+        risk: sim.risk,
+        summary: sim.summary,
+      });
+    } catch (err) {
+      this.buildToolResult(
+        id,
+        {
+          lockout: "LOCKOUT_STORE_ERROR",
+          tool: toolName,
+          message: err instanceof Error ? err.message : String(err),
+        },
+        true,
+      );
+      return;
+    }
 
     if (
       !this.recordAuditSafe(id, {
@@ -773,7 +931,20 @@ export class StdioLockoutProxy {
           const er = elicitRes.result as { action?: string; content?: { approve?: boolean } };
           if (er.action === "accept" && er.content?.approve === true) {
             const operator = `elicitation:${resolveActor()}`;
-            this.plans.approve(plan.shortHash, operator);
+            const approveRes = this.plans.approve(plan.planHash, operator);
+            if (!approveRes.ok) {
+              this.buildToolResult(
+                id,
+                {
+                  lockout: "BLOCKED_ELICITATION_APPROVAL_FAILED",
+                  planHash: plan.planHash,
+                  shortHash: plan.shortHash,
+                  message: approveRes.reason ?? "Failed to record elicitation approval.",
+                },
+                true,
+              );
+              return;
+            }
             const consumed = this.plans.tryConsumeApproval(this.policy.serverName, toolName, cleanArgs);
             if (consumed.approved) {
               if (
@@ -799,15 +970,11 @@ export class StdioLockoutProxy {
               ) {
                 return;
               }
-              const liveRes = await this.callUpstreamInternal("tools/call", {
-                name: toolName,
-                arguments: cleanArgs,
-              });
-              this.forwardSanitizedResponse(id, liveRes);
+              await this.callAndForwardTool(id, toolName, cleanArgs);
               return;
             }
           } else {
-            this.plans.reject(plan.shortHash);
+            this.plans.reject(plan.planHash);
             if (
               !this.recordAuditSafe(id, {
                 tool: toolName,
@@ -875,10 +1042,7 @@ export class StdioLockoutProxy {
     if (result && Array.isArray(result.content)) {
       const sanitizedContent = result.content.map((block) => {
         if (block.type === "text" && typeof block.text === "string") {
-          let text = redactString(block.text);
-          if (Buffer.byteLength(text, "utf8") > maxBytes) {
-            text = `${text.slice(0, maxBytes)}\n... [truncated by mcp-lockout maxOutputBytes=${maxBytes}]`;
-          }
+          const text = truncateUtf8(redactString(block.text), maxBytes);
           return { ...block, text };
         }
         return block;
