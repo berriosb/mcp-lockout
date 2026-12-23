@@ -108,7 +108,11 @@ describe("HMAC Audit Verification Edge Cases", () => {
     const key = "edge-case-key-1234567890abcdef";
     process.env.TEST_EDGE_HMAC = key;
 
-    expect(verifyAuditLog(logPath, key)).toEqual({ valid: true, entries: 0 });
+    expect(verifyAuditLog(logPath, key)).toEqual({
+      valid: true,
+      entries: 0,
+      totals: { total: 0, blocked: 0, preflight: 0, approved: 0, read: 0 },
+    });
 
     const log = new HmacAuditLog({
       logPath,

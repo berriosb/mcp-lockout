@@ -430,6 +430,6 @@ describe("HTML Audit Dossier & Interactive Demo", () => {
     expect(help).toContain("mcp-lockout demo");
     expect(help).toContain("mcp-lockout watch");
     expect(help).toContain("mcp-lockout pin");
-    expect(help).toContain("audit <verify|tail|report>");
+    expect(help).toContain("audit <verify|tail|report|checkpoint>");
   });
 });

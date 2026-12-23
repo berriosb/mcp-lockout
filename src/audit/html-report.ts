@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { AuditEntry, AuditVerifyResult, HmacKeySource } from "./hmac-log.js";
@@ -44,12 +45,66 @@ export interface AuditReportInput {
   pins: Record<string, Record<string, ToolPinRecord>>;
 }
 
+const INLINE_REPORT_SCRIPT = `
+  const btns = Array.from(document.querySelectorAll('.fbtn'));
+  const q = document.getElementById('q');
+  const rows = Array.from(document.querySelectorAll('#rows tr[data-bucket]'));
+  let active = 'all';
+  function apply() {
+    const term = (q.value || '').trim().toLowerCase();
+    for (const r of rows) {
+      const okBucket = active === 'all' || r.dataset.bucket === active;
+      const okSearch = !term || (r.dataset.search || '').includes(term);
+      r.style.display = okBucket && okSearch ? '' : 'none';
+    }
+  }
+  function selectTab(btn) {
+    btns.forEach(x => {
+      const isSelected = x === btn;
+      x.classList.toggle('active', isSelected);
+      x.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    });
+    active = btn.dataset.filter || 'all';
+    apply();
+  }
+  btns.forEach((b, idx) => {
+    b.addEventListener('click', () => selectTab(b));
+    b.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') {
+        const next = btns[(idx + 1) % btns.length];
+        next.focus();
+        selectTab(next);
+      } else if (e.key === 'ArrowLeft') {
+        const prev = btns[(idx - 1 + btns.length) % btns.length];
+        prev.focus();
+        selectTab(prev);
+      }
+    });
+  });
+  q.addEventListener('input', apply);
+`;
+
+const INLINE_SCRIPT_CSP_HASH = createHash("sha256")
+  .update(INLINE_REPORT_SCRIPT, "utf8")
+  .digest("base64");
+
 export function renderAuditReportHtml(input: AuditReportInput): string {
-  const blockedCount = input.entries.filter((e) => e.status.startsWith("blocked_")).length;
-  const preflightCount = input.entries.filter(
-    (e) => e.status === "preflight_locked" || e.status === "dry_run_native",
-  ).length;
-  const approvedCount = input.entries.filter((e) => e.status === "approved_execute").length;
+  const totals = input.verifyResult.totals;
+  const totalCount = totals ? totals.total : input.entries.length;
+  const blockedCount = totals
+    ? totals.blocked
+    : input.entries.filter((e) => e.status.startsWith("blocked_")).length;
+  const preflightCount = totals
+    ? totals.preflight
+    : input.entries.filter(
+        (e) => e.status === "preflight_locked" || e.status === "dry_run_native",
+      ).length;
+  const approvedCount = totals
+    ? totals.approved
+    : input.entries.filter((e) => e.status === "approved_execute").length;
+  const readCount = totals
+    ? totals.read
+    : input.entries.filter((e) => statusBucket(e.status) === "read").length;
 
   const pinEntries: Array<{ server: string; tool: string; record: ToolPinRecord }> = [];
   for (const [server, tools] of Object.entries(input.pins)) {
@@ -71,7 +126,7 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
       return `<tr data-bucket="${bucket}" data-search="${esc(searchBlob)}">
   <td class="mono num">#${e.seq}</td>
   <td class="mono nowrap">${esc(e.ts.replace("T", " ").slice(0, 19))}Z</td>
-  <td><div class="strong">${esc(e.server)}.<span class="mono">${esc(e.tool)}</span></div><div class="sub">${esc(e.actor)} · ${esc(e.client)}</div></td>
+  <td><div class="strong">${esc(e.server)}.<span class="mono">${esc(e.tool)}</span></div><div class="sub">${esc(e.actor)} · ${esc(e.client)}${e.traceparent ? ` · trace ${esc(e.traceparent.split("-")[1]?.slice(0, 8) ?? e.traceparent.slice(0, 8))}` : ""}</div></td>
   <td><span class="mark mark-${tone}">${esc(e.status)}</span></td>
   <td><div class="reason">${esc(e.reason ?? "—")}</div>${
     argsJson
@@ -125,6 +180,7 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-${INLINE_SCRIPT_CSP_HASH}'; base-uri 'none'; form-action 'none';">
 <title>mcp-lockout — Governance &amp; HMAC Audit Dossier</title>
 <style>
   :root {
@@ -254,7 +310,7 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
   </div>
 
   <div class="kpis">
-    <div class="kpi"><div class="lbl">Audited Events</div><div class="val mono">${input.entries.length}</div></div>
+    <div class="kpi"><div class="lbl">Audited Events</div><div class="val mono">${totalCount}</div></div>
     <div class="kpi"><div class="lbl">Blocked Threats</div><div class="val mono danger">${blockedCount}</div></div>
     <div class="kpi"><div class="lbl">Preflight Sims</div><div class="val mono warn">${preflightCount}</div></div>
     <div class="kpi"><div class="lbl">Human Releases</div><div class="val mono ok">${approvedCount}</div></div>
@@ -272,11 +328,11 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
     ${truncationNotice}
     <div class="toolbar">
       <div class="filters" role="tablist" aria-label="Filter audit events by status">
-        <button class="fbtn active" role="tab" aria-selected="true" aria-controls="ledger-panel" data-filter="all" type="button">All (${input.entries.length})</button>
+        <button class="fbtn active" role="tab" aria-selected="true" aria-controls="ledger-panel" data-filter="all" type="button">All (${totalCount})</button>
         <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="blocked" type="button">Blocked (${blockedCount})</button>
         <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="preflight" type="button">Preflight (${preflightCount})</button>
         <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="approved" type="button">Approved (${approvedCount})</button>
-        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="read" type="button">Read</button>
+        <button class="fbtn" role="tab" aria-selected="false" aria-controls="ledger-panel" data-filter="read" type="button">Read (${readCount})</button>
       </div>
       <input id="q" type="search" placeholder="Filter by tool, actor, client, hash..." aria-label="Filter audit entries">
     </div>
@@ -311,44 +367,7 @@ export function renderAuditReportHtml(input: AuditReportInput): string {
     <span>Self-contained offline HTML · Zero external assets</span>
   </footer>
 </main>
-<script>
-  const btns = Array.from(document.querySelectorAll('.fbtn'));
-  const q = document.getElementById('q');
-  const rows = Array.from(document.querySelectorAll('#rows tr[data-bucket]'));
-  let active = 'all';
-  function apply() {
-    const term = (q.value || '').trim().toLowerCase();
-    for (const r of rows) {
-      const okBucket = active === 'all' || r.dataset.bucket === active;
-      const okSearch = !term || (r.dataset.search || '').includes(term);
-      r.style.display = okBucket && okSearch ? '' : 'none';
-    }
-  }
-  function selectTab(btn) {
-    btns.forEach(x => {
-      const isSelected = x === btn;
-      x.classList.toggle('active', isSelected);
-      x.setAttribute('aria-selected', isSelected ? 'true' : 'false');
-    });
-    active = btn.dataset.filter || 'all';
-    apply();
-  }
-  btns.forEach((b, idx) => {
-    b.addEventListener('click', () => selectTab(b));
-    b.addEventListener('keydown', (e) => {
-      if (e.key === 'ArrowRight') {
-        const next = btns[(idx + 1) % btns.length];
-        next.focus();
-        selectTab(next);
-      } else if (e.key === 'ArrowLeft') {
-        const prev = btns[(idx - 1 + btns.length) % btns.length];
-        prev.focus();
-        selectTab(prev);
-      }
-    });
-  });
-  q.addEventListener('input', apply);
-</script>
+<script>${INLINE_REPORT_SCRIPT}</script>
 </body>
 </html>
 `;

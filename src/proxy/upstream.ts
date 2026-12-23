@@ -236,6 +236,13 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
 
   setProtocolVersion(version: string): void {
     this.protocolVersion = version;
+    if (this.isStatelessProtocol()) {
+      this.sessionId = null;
+    }
+  }
+
+  private isStatelessProtocol(): boolean {
+    return Boolean(this.protocolVersion && this.protocolVersion >= "2026-07-28");
   }
 
   async send(msg: Record<string, unknown>): Promise<void> {
@@ -246,7 +253,8 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
       ...(this.extraHeaders ?? {}),
     };
 
-    if (this.sessionId) {
+    const stateless = this.isStatelessProtocol();
+    if (this.sessionId && !stateless) {
       headers["Mcp-Session-Id"] = this.sessionId;
     }
     if (this.protocolVersion) {
@@ -257,6 +265,11 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
       const params = msg.params as Record<string, unknown> | undefined;
       if (msg.method === "tools/call" && typeof params?.name === "string") {
         headers["Mcp-Name"] = params.name;
+      }
+      const meta = params?._meta as Record<string, unknown> | undefined;
+      const traceparent = typeof meta?.traceparent === "string" ? meta.traceparent.trim() : "";
+      if (/^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i.test(traceparent)) {
+        headers.traceparent = traceparent;
       }
     }
     if (this.authEnv) {
@@ -279,14 +292,17 @@ export class StreamableHttpUpstreamBridge implements UpstreamBridge {
         method: "POST",
         headers,
         body: JSON.stringify(msg),
+        redirect: "error",
         signal: controller.signal,
       });
 
       if (this.stopped) return;
 
-      const returnedSession = res.headers.get("mcp-session-id");
-      if (returnedSession) {
-        this.sessionId = returnedSession;
+      if (!stateless) {
+        const returnedSession = res.headers.get("mcp-session-id");
+        if (returnedSession) {
+          this.sessionId = returnedSession;
+        }
       }
 
       if (res.status === 202 || res.status === 204) {

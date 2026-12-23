@@ -48,15 +48,15 @@ When an agent calls a mutating tool under `mode: lockout`, **`mcp-lockout` does 
 
 | Level | Simulator | What happens before execution |
 |---|---|---|
-| **Level 3c** | `sql-live-rollback` | On Node 22+ with `sqlitePreviewDb` (or `db_path`), executes single DML inside **`BEGIN IMMEDIATE; ...; ROLLBACK;`** and reports exact affected row count & table percentage with **0 committed changes**. |
-| **Level 3b** | `sql-preview` | Strips SQL comments (`--`, `/* */`), splits stacked statements, detects writable CTEs (`WITH ... DELETE/UPDATE/INSERT`) and `WHERE`-less mutations (`CRITICAL`), and returns safe `SELECT COUNT(*)` / `ROLLBACK` templates. |
-| **Level 3a** | `fs-diff` | Computes a **real unified diff (`+`/`-`)** against the file inside `workspaceRoot` without modifying disk. |
+| **Level 3c** | `sql-live-rollback` | On Node 22+ with `sqlitePreviewDb` (or `db_path`), copies the DB (+ WAL/SHM, capped at 64 MB) to an isolated temp dir, executes single DML inside **`BEGIN IMMEDIATE; ...; ROLLBACK;`** and reports exact affected row count & table percentage with **0 committed changes** and zero writes to the real DB file. |
+| **Level 3b** | `sql-preview` | Strips SQL comments (`--`, `/* */`), defends against standard vs backslash-escaped quote bypasses, splits stacked statements, detects writable CTEs, `EXPLAIN ANALYZE <DML>`, `INTO OUTFILE`, and `WHERE`-less mutations (`CRITICAL`), and returns safe `SELECT COUNT(*)` / `ROLLBACK` templates. |
+| **Level 3a** | `fs-diff` | Computes a **real multi-hunk LCS unified diff (`+`/`-`)** against files inside `workspaceRoot` (including `edit_file` `old_string`/`new_string` & `edits[]`) without modifying disk. |
 | **Level 2** | `schema-dryrun` | Inspects upstream `tools/list` schemas. If a tool declares `dry_run`, `dryRun`, `validate_only`, `what_if`, or `simulate`, forces it to `true` automatically (even if the agent passed `false`), returning the upstream dry-run output while keeping live execution locked. |
 | **Level 1** | `plan-preview` | Universal fallback for 100 % of MCP tools: locks the call, redacts secrets, hashes `{server, tool, args}`, and requests human release. |
 
 ### Two Seamless Human Release Flows
 1. **In-client 1-click approval (MCP Elicitation — `elicitation/create`):** When your client supports MCP Elicitation (**Claude Code, OpenCode, Antigravity, Codex, VS Code**), `mcp-lockout` prompts you directly inside the agent with the risk level, diff/row-count preview, and `plan_hash`. Approve once and execution proceeds seamlessly in a single turn.
-2. **Out-of-band terminal release (`watch` / `approve`):** On clients without Elicitation (or with `elicitation: never`), `mcp-lockout` fails closed with `PREFLIGHT_LOCKED` so the operator can inspect and press `[a]` in `mcp-lockout watch` or run `mcp-lockout approve <shortHash>`.
+2. **Out-of-band terminal release (`watch` / `approve`):** On clients without Elicitation (or with `elicitation: never`), `mcp-lockout` fails closed with `PREFLIGHT_LOCKED` (plus MCP `2026-07-28` `inputRequired` payload for stateless clients) so the operator can inspect and press `[a]` in `mcp-lockout watch` or run `mcp-lockout approve <shortHash>`.
 
 ---
 
@@ -105,23 +105,25 @@ npx -y mcp-lockout unwrap --apply
 }
 ```
 
-Remote non-loopback connections enforce `https://` by default (pass `--allow-insecure-http` explicitly only on isolated local/dev networks). Add `--readonly` or export `MCP_LOCKOUT_READONLY=1` for a deployment-level kill switch that **no prompt or server policy can bypass**.
+Remote non-loopback connections enforce `https://` by default (pass `--allow-insecure-http` explicitly only on isolated local/dev networks) and refuse HTTP redirects (`redirect: "error"`). Add `--readonly` or export `MCP_LOCKOUT_READONLY=1` for a deployment-level kill switch that **no prompt or server policy can bypass**.
 
 ### 3. Diagnostics, operator console, schema pinning & audit dossiers
 
 ```bash
-mcp-lockout doctor                         # Check Node/SQLite, policy YAML, HMAC key source, lock stores & unprotected MCPs
+mcp-lockout doctor                         # Read-only check: Node/SQLite, strict YAML, HMAC key source, lock stores & coverage
 mcp-lockout doctor --json                  # Machine-readable posture output for CI/security checks
 mcp-lockout watch                          # Real-time single-keypress approval console ([a]/[r]) with feedback toasts
 mcp-lockout pending                        # List pending lockout plans
 mcp-lockout approve <hash>                 # Release single-use lockout tag for exact payload (>= 6 hex chars)
-mcp-lockout reject <hash>                  # Revoke a pending plan
-mcp-lockout pin list                       # Inspect SHA-256 pinned tool schemas (anti-rug-pull)
+mcp-lockout reject <hash>                  # Revoke a pending plan (preserved against retry)
+mcp-lockout pin list                       # Inspect SHA-256 pinned tool schemas (anti-rug-pull; opt-in strictPins)
 mcp-lockout pin reset [server]             # Re-pin after auditing an upstream server upgrade
-mcp-lockout audit tail                     # View recent calls with actor & client attribution
-mcp-lockout audit verify                   # Cryptographically verify every HMAC link in audit.jsonl (timingSafeEqual)
-mcp-lockout audit report --out audit.html  # Generate responsive offline HTML audit dossier (with Pinned Schemas + print CSS)
-mcp-lockout status                         # Print active security posture & detected agents
+mcp-lockout audit tail                     # View recent calls with actor & client attribution (bounded backward reader)
+mcp-lockout audit verify                   # Stream-verify every HMAC link in audit.jsonl (timingSafeEqual)
+mcp-lockout audit checkpoint --out <file>  # Save HMAC-signed anchor against truncation / rewrite-from-GENESIS
+mcp-lockout audit checkpoint --verify <f>  # Verify audit.jsonl against a saved checkpoint
+mcp-lockout audit report --out audit.html  # Generate CSP-hardened offline HTML audit dossier (accurate total KPIs + print CSS)
+mcp-lockout status                         # Read-only posture & detected agents JSON
 ```
 
 ---
@@ -142,5 +144,5 @@ mcp-lockout status                         # Print active security posture & det
 pnpm install
 pnpm run typecheck
 pnpm run build
-pnpm test   # 66 tests across 7 suites
+pnpm test   # 85 tests across 9 suites (pretest builds dist/)
 ```

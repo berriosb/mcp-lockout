@@ -8,9 +8,10 @@ import {
 } from "../policy/evaluator.js";
 import { PlanStore, stripMetaArgs } from "../policy/plan-gate.js";
 import { HmacAuditLog, resolveActor, type AuditStatus } from "../audit/hmac-log.js";
-import { inspectPathArgs } from "../security/paths.js";
+import { checkSafePath, inspectPathArgs } from "../security/paths.js";
 import { findSecretArgKeys, redactString, redactValue } from "../security/redactor.js";
-import { SchemaPinStore } from "../security/pinning.js";
+import { detectPoisonedDescription, SchemaPinStore } from "../security/pinning.js";
+import { matchAnyGlob } from "../utils/canonical.js";
 import {
   buildUniversalPlanPreview,
   detectNativeDryRunParam,
@@ -80,11 +81,14 @@ export class StdioLockoutProxy {
   private toolCatalog = new Map<string, McpToolDefinition>();
   private quarantinedTools = new Map<string, string>();
   private catalogLoaded = false;
+  private strictBaselineExisted = false;
+  private untrustedSources = new Set<string>();
+  private privateSources = new Set<string>();
   private internalIdCounter = 1;
   private clientReqIdCounter = 1;
   private pendingUpstream = new Map<string, PendingCall>();
   private pendingClientRequests = new Map<string, PendingCall>();
-  private clientInterceptedIds = new Map<string, { method: string; originalId: string | number | null }>();
+  private clientInterceptedIds = new Map<string, { method: string; originalId: string | number | null; append?: boolean }>();
 
   constructor(options: StdioProxyOptions) {
     this.policy = options.policy;
@@ -251,6 +255,41 @@ export class StdioLockoutProxy {
     });
   }
 
+  private extractTraceparent(params?: Record<string, unknown>): string | undefined {
+    const meta = params?._meta as Record<string, unknown> | undefined;
+    const raw = typeof meta?.traceparent === "string" ? meta.traceparent.trim() : "";
+    return /^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/i.test(raw) ? raw : undefined;
+  }
+
+  private getControlPlanePaths(): string[] {
+    return [
+      this.policy.stateDir,
+      this.policy.auditPath,
+      ...(this.policy.configPath ? [this.policy.configPath] : []),
+    ];
+  }
+
+  private recordTaintSource(label: string): void {
+    const taint = this.policy.server.taint;
+    if (taint.untrustedTools.length > 0 && matchAnyGlob(taint.untrustedTools, label)) {
+      this.untrustedSources.add(label);
+    }
+    if (taint.privateTools.length > 0 && matchAnyGlob(taint.privateTools, label)) {
+      this.privateSources.add(label);
+    }
+  }
+
+  private isSessionTainted(): boolean {
+    const taint = this.policy.server.taint;
+    if (taint.externalWriteTools.length === 0 || taint.untrustedTools.length === 0) {
+      return false;
+    }
+    if (taint.privateTools.length > 0) {
+      return this.untrustedSources.size > 0 && this.privateSources.size > 0;
+    }
+    return this.untrustedSources.size > 0;
+  }
+
   private recordAuditSafe(
     id: string | number | null,
     input: {
@@ -258,6 +297,7 @@ export class StdioLockoutProxy {
       effect: "read" | "mutate" | "governance";
       status: AuditStatus;
       planHash?: string;
+      traceparent?: string;
       reason?: string;
       args?: unknown;
     },
@@ -306,7 +346,7 @@ export class StdioLockoutProxy {
       if (intercepted.method === "tools/list" && msg.result && typeof msg.result === "object") {
         const res = msg.result as { tools?: McpToolDefinition[]; [k: string]: unknown };
         try {
-          const filtered = this.filterAndRegisterTools(res.tools ?? []);
+          const filtered = this.filterAndRegisterTools(res.tools ?? [], Boolean(intercepted.append));
           this.writeClient({ ...msg, id: intercepted.originalId, result: { ...res, tools: filtered } });
         } catch (err) {
           this.writeClient({
@@ -325,14 +365,20 @@ export class StdioLockoutProxy {
     this.writeClient(msg);
   }
 
-  private filterAndRegisterTools(tools: McpToolDefinition[]): McpToolDefinition[] {
-    this.toolCatalog.clear();
-    this.quarantinedTools.clear();
+  private filterAndRegisterTools(tools: McpToolDefinition[], append = false): McpToolDefinition[] {
+    if (!append) {
+      this.toolCatalog.clear();
+      this.quarantinedTools.clear();
+      const existingPins = this.pins.listPins()[this.policy.serverName];
+      this.strictBaselineExisted = Boolean(existingPins && Object.keys(existingPins).length > 0);
+    }
     this.catalogLoaded = true;
 
     const pinResult = this.pins.verifyAndPin(this.policy.serverName, tools, {
       pinSchemas: this.policy.server.pinSchemas,
       blockPoisonedDescriptions: this.policy.server.blockPoisonedDescriptions,
+      strictPins: this.policy.server.strictPins,
+      hadExistingBaseline: this.strictBaselineExisted,
     });
 
     for (const d of pinResult.drifted) {
@@ -353,7 +399,7 @@ export class StdioLockoutProxy {
     }
 
     for (const p of pinResult.poisoned) {
-      const reason = `Tool poisoning pattern "${p.matchedPattern}" detected in description of "${p.tool}".`;
+      const reason = `Tool poisoning pattern "${p.matchedPattern}" detected in definition of "${p.tool}".`;
       this.quarantinedTools.set(p.tool, reason);
       try {
         this.audit.record({
@@ -366,6 +412,23 @@ export class StdioLockoutProxy {
         });
       } catch {
         // Non-fatal during list
+      }
+    }
+
+    for (const toolName of pinResult.unpinned) {
+      const reason = `New unpinned tool "${toolName}" blocked by strictPins. Run \`mcp-lockout pin reset ${this.policy.serverName}\` after auditing upstream.`;
+      this.quarantinedTools.set(toolName, reason);
+      try {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: toolName,
+          effect: "governance",
+          status: "blocked_rug_pull",
+          reason,
+        });
+      } catch {
+        // Non-fatal during list; enforced fail-closed on tools/call
       }
     }
 
@@ -406,9 +469,19 @@ export class StdioLockoutProxy {
   private async ensureCatalogLoaded(): Promise<void> {
     if (this.catalogLoaded) return;
     try {
-      const res = await this.callUpstreamInternal("tools/list");
-      const tools = (res.result as { tools?: McpToolDefinition[] } | undefined)?.tools ?? [];
-      this.filterAndRegisterTools(tools);
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const res = await this.callUpstreamInternal(
+          "tools/list",
+          cursor ? { cursor } : undefined,
+        );
+        const result = res.result as
+          | { tools?: McpToolDefinition[]; nextCursor?: string }
+          | undefined;
+        this.filterAndRegisterTools(result?.tools ?? [], page > 0);
+        cursor = typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined;
+        if (!cursor) break;
+      }
     } catch (err) {
       this.errOutput.write(
         `[mcp-lockout] Catalog refresh warning: ${err instanceof Error ? err.message : String(err)}\n`,
@@ -475,8 +548,33 @@ export class StdioLockoutProxy {
     }
 
     if (req.method === "tools/list" && req.id !== undefined) {
-      this.clientInterceptedIds.set(String(req.id), { method: "tools/list", originalId: req.id });
+      const hasCursor = typeof req.params?.cursor === "string" && req.params.cursor.length > 0;
+      this.clientInterceptedIds.set(String(req.id), {
+        method: "tools/list",
+        originalId: req.id,
+        append: hasCursor,
+      });
       this.sendUpstream(raw);
+      return;
+    }
+
+    if (req.method === "resources/read" && req.id !== undefined) {
+      await this.handleResourceRead(req);
+      return;
+    }
+
+    if (req.method === "resources/list" && req.id !== undefined) {
+      await this.handleSanitizedList(req, "resources");
+      return;
+    }
+
+    if (req.method === "prompts/get" && req.id !== undefined) {
+      await this.handlePromptGet(req);
+      return;
+    }
+
+    if (req.method === "prompts/list" && req.id !== undefined) {
+      await this.handleSanitizedList(req, "prompts");
       return;
     }
 
@@ -486,6 +584,253 @@ export class StdioLockoutProxy {
     }
 
     this.sendUpstream(raw);
+  }
+
+  private async handleSanitizedList(
+    req: JsonRpcRequest,
+    kind: "resources" | "prompts",
+  ): Promise<void> {
+    const id = req.id ?? null;
+    const method = `${kind}/list`;
+    const traceparent = this.extractTraceparent(req.params);
+    try {
+      const res = await this.callUpstreamInternal(method, req.params);
+      if (res.error) {
+        this.recordAuditSafe(id, { tool: method, effect: "read", status: "upstream_error", traceparent });
+        this.forwardSanitizedResponse(id, res);
+        return;
+      }
+      const maxBytes = this.policy.config.maxOutputBytes;
+      const result = res.result as Record<string, unknown> | undefined;
+      if (result && Array.isArray(result[kind])) {
+        const sanitizedItems = (result[kind] as Array<Record<string, unknown>>).map((item) => {
+          const next = { ...item };
+          if (typeof next.description === "string") {
+            next.description = truncateUtf8(redactString(next.description), maxBytes);
+          }
+          if (typeof next.uri === "string") {
+            next.uri = redactString(next.uri);
+          }
+          return next;
+        });
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: method,
+          effect: "read",
+          status: "allowed_read",
+          ...(traceparent ? { traceparent } : {}),
+        });
+        this.writeClient({ jsonrpc: "2.0", id, result: { ...result, [kind]: sanitizedItems } });
+        return;
+      }
+      this.writeClient({ ...res, id });
+    } catch (err) {
+      this.writeClient({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
+  }
+
+  private async handleResourceRead(req: JsonRpcRequest): Promise<void> {
+    const id = req.id ?? null;
+    const params = req.params ?? {};
+    const uri = typeof params.uri === "string" ? params.uri : "";
+    const traceparent = this.extractTraceparent(params);
+
+    const check = checkSafePath(uri, this.policy.workspaceRoot, this.getControlPlanePaths());
+    if (!check.allowed) {
+      const reason = check.reason ?? `Resource URI "${uri}" violates workspace boundary.`;
+      try {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: "resources/read",
+          effect: "read",
+          status: "blocked_path",
+          ...(traceparent ? { traceparent } : {}),
+          reason,
+          args: { uri },
+        });
+      } catch {
+        // still block fail-closed
+      }
+      this.writeClient({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: -32000,
+          message: `BLOCKED_PATH_BOUNDARY: ${reason}`,
+        },
+      });
+      return;
+    }
+
+    try {
+      const res = await this.callUpstreamInternal("resources/read", params);
+      if (res.error) {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: "resources/read",
+          effect: "read",
+          status: "upstream_error",
+          ...(traceparent ? { traceparent } : {}),
+          args: { uri },
+        });
+        this.forwardSanitizedResponse(id, res);
+        return;
+      }
+
+      const maxBytes = this.policy.config.maxOutputBytes;
+      const result = res.result as
+        | { contents?: Array<Record<string, unknown>>; [k: string]: unknown }
+        | undefined;
+      if (result && Array.isArray(result.contents)) {
+        const sanitizedContents = result.contents.map((item) => {
+          const next = { ...item };
+          if (typeof next.text === "string") {
+            next.text = truncateUtf8(redactString(next.text), maxBytes);
+          }
+          if (typeof next.blob === "string" && Buffer.byteLength(next.blob, "utf8") > maxBytes) {
+            next.blob = truncateUtf8(next.blob, maxBytes);
+          }
+          return next;
+        });
+        this.recordTaintSource("resources/read");
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: "resources/read",
+          effect: "read",
+          status: "allowed_read",
+          ...(traceparent ? { traceparent } : {}),
+          args: { uri },
+        });
+        this.writeClient({
+          jsonrpc: "2.0",
+          id,
+          result: { ...result, contents: sanitizedContents },
+        });
+        return;
+      }
+      this.recordTaintSource("resources/read");
+      this.writeClient({ ...res, id });
+    } catch (err) {
+      this.writeClient({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
+  }
+
+  private async handlePromptGet(req: JsonRpcRequest): Promise<void> {
+    const id = req.id ?? null;
+    const params = req.params ?? {};
+    const promptName = typeof params.name === "string" ? params.name : "";
+    const traceparent = this.extractTraceparent(params);
+
+    try {
+      const res = await this.callUpstreamInternal("prompts/get", params);
+      if (res.error) {
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: `prompts/get:${promptName}`,
+          effect: "read",
+          status: "upstream_error",
+          ...(traceparent ? { traceparent } : {}),
+          args: params.arguments,
+        });
+        this.forwardSanitizedResponse(id, res);
+        return;
+      }
+
+      const maxBytes = this.policy.config.maxOutputBytes;
+      const result = res.result as
+        | { description?: string; messages?: Array<Record<string, unknown>>; [k: string]: unknown }
+        | undefined;
+
+      if (this.policy.server.blockPoisonedDescriptions && result) {
+        const textsToScan: string[] = [];
+        if (typeof result.description === "string") textsToScan.push(result.description);
+        if (Array.isArray(result.messages)) {
+          for (const msg of result.messages) {
+            const content = msg?.content as { type?: string; text?: string } | undefined;
+            if (content?.type === "text" && typeof content.text === "string") {
+              textsToScan.push(content.text);
+            }
+          }
+        }
+        for (const text of textsToScan) {
+          const hit = detectPoisonedDescription(text);
+          if (hit) {
+            const reason = `Prompt poisoning pattern "${hit}" detected in prompt "${promptName}".`;
+            try {
+              this.audit.record({
+                client: this.clientLabel,
+                server: this.policy.serverName,
+                tool: `prompts/get:${promptName}`,
+                effect: "governance",
+                status: "blocked_rug_pull",
+                ...(traceparent ? { traceparent } : {}),
+                reason,
+              });
+            } catch {
+              // block fail-closed
+            }
+            this.writeClient({
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32000, message: `BLOCKED_RUG_PULL: ${reason}` },
+            });
+            return;
+          }
+        }
+      }
+
+      if (result) {
+        const nextResult: Record<string, unknown> = { ...result };
+        if (typeof nextResult.description === "string") {
+          nextResult.description = truncateUtf8(redactString(nextResult.description), maxBytes);
+        }
+        if (Array.isArray(result.messages)) {
+          nextResult.messages = result.messages.map((msg) => {
+            const content = msg?.content as { type?: string; text?: string; [k: string]: unknown } | undefined;
+            if (content?.type === "text" && typeof content.text === "string") {
+              return {
+                ...msg,
+                content: { ...content, text: truncateUtf8(redactString(content.text), maxBytes) },
+              };
+            }
+            return msg;
+          });
+        }
+        this.recordTaintSource("prompts/get");
+        this.audit.record({
+          client: this.clientLabel,
+          server: this.policy.serverName,
+          tool: `prompts/get:${promptName}`,
+          effect: "read",
+          status: "allowed_read",
+          ...(traceparent ? { traceparent } : {}),
+          args: params.arguments,
+        });
+        this.writeClient({ jsonrpc: "2.0", id, result: nextResult });
+        return;
+      }
+
+      this.writeClient({ ...res, id });
+    } catch (err) {
+      this.writeClient({
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
   }
 
   private buildToolResult(
@@ -543,6 +888,7 @@ export class StdioLockoutProxy {
     const id = req.id ?? null;
     const params = req.params ?? {};
     const toolName = typeof params.name === "string" ? params.name : "";
+    const traceparent = this.extractTraceparent(params);
     const args =
       params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
         ? (params.arguments as Record<string, unknown>)
@@ -584,6 +930,11 @@ export class StdioLockoutProxy {
         quarantinedTools: Array.from(this.quarantinedTools.keys()),
         pendingPlans: pendingCount,
         approvedPlans: approvedCount,
+        sessionTainted: this.isSessionTainted(),
+        taintSources: {
+          untrusted: Array.from(this.untrustedSources),
+          private: Array.from(this.privateSources),
+        },
         simulators: this.policy.server.simulators,
         ...(storeErrors.length > 0 ? { storeErrors } : {}),
       });
@@ -599,7 +950,7 @@ export class StdioLockoutProxy {
     // 0. Quarantined by rug-pull / tool-poisoning guard
     if (this.quarantinedTools.has(toolName)) {
       const reason = this.quarantinedTools.get(toolName)!;
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_rug_pull", reason, args })) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_rug_pull", traceparent, reason, args })) {
         return;
       }
       this.buildToolResult(id, { lockout: "BLOCKED_RUG_PULL", server: this.policy.serverName, tool: toolName, message: reason }, true);
@@ -611,7 +962,7 @@ export class StdioLockoutProxy {
 
     // 1. Blocked by allow/deny/blocked policy
     if (classification === "blocked") {
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_policy", reason: "Tool is denied or not allowlisted by mcp-lockout policy.", args })) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_policy", traceparent, reason: "Tool is denied or not allowlisted by mcp-lockout policy.", args })) {
         return;
       }
       this.buildToolResult(id, { lockout: "BLOCKED_POLICY", server: this.policy.serverName, tool: toolName, message: `Tool "${toolName}" is blocked by mcp-lockout policy.` }, true);
@@ -622,7 +973,7 @@ export class StdioLockoutProxy {
     if (this.policy.server.blockSecretArgs) {
       const secretKeys = findSecretArgKeys(args, this.policy.config.redactKeys);
       if (secretKeys.length > 0) {
-        if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_secret", reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`, args })) {
+        if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_secret", traceparent, reason: `Secret-like argument keys forbidden: ${secretKeys.join(", ")}`, args })) {
           return;
         }
         this.buildToolResult(
@@ -639,11 +990,16 @@ export class StdioLockoutProxy {
       }
     }
 
-    // 3. Workspace path containment
-    const pathCheck = inspectPathArgs(args, this.policy.server.pathArgs, this.policy.workspaceRoot);
+    // 3. Workspace path containment & control-plane self-defense
+    const pathCheck = inspectPathArgs(
+      args,
+      this.policy.server.pathArgs,
+      this.policy.workspaceRoot,
+      this.getControlPlanePaths(),
+    );
     if (pathCheck.violations.length > 0) {
       const first = pathCheck.violations[0]!;
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_path", reason: first.reason, args })) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: classification, status: "blocked_path", traceparent, reason: first.reason, args })) {
         return;
       }
       this.buildToolResult(
@@ -660,19 +1016,54 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 4. Read-only tool -> forward cleanly and audit
-    if (classification === "read") {
+    // 3b. Cross-step anti-"lethal trifecta" taint guard
+    const taintPolicy = this.policy.server.taint;
+    const isTaintedExternalWrite =
+      this.isSessionTainted() &&
+      taintPolicy.externalWriteTools.length > 0 &&
+      matchAnyGlob(taintPolicy.externalWriteTools, toolName);
+    const taintSourcesList = [
+      ...Array.from(this.untrustedSources),
+      ...Array.from(this.privateSources),
+    ];
+    if (isTaintedExternalWrite && taintPolicy.action === "block") {
+      const reason = `Blocked potential cross-tool exfiltration: session tainted by [${taintSourcesList.join(", ")}] before calling external write tool "${toolName}".`;
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_taint", traceparent, reason, args })) {
+        return;
+      }
+      this.buildToolResult(
+        id,
+        {
+          lockout: "BLOCKED_TAINT_EXFILTRATION",
+          server: this.policy.serverName,
+          tool: toolName,
+          taintSources: {
+            untrusted: Array.from(this.untrustedSources),
+            private: Array.from(this.privateSources),
+          },
+          message: reason,
+        },
+        true,
+      );
+      return;
+    }
+
+    // 4. Read-only tool -> forward cleanly and audit (unless escalated by taint guard)
+    if (classification === "read" && !isTaintedExternalWrite) {
       try {
         const res = await this.callUpstreamInternal("tools/call", {
           name: toolName,
           arguments: stripMetaArgs(args),
         });
-        if (!this.recordAuditSafe(id, { tool: toolName, effect: "read", status: res.error ? "upstream_error" : "allowed_read", args })) {
+        if (!this.recordAuditSafe(id, { tool: toolName, effect: "read", status: res.error ? "upstream_error" : "allowed_read", traceparent, args })) {
           return;
+        }
+        if (!res.error) {
+          this.recordTaintSource(toolName);
         }
         this.forwardSanitizedResponse(id, res);
       } catch (err) {
-        this.recordAuditSafe(id, { tool: toolName, effect: "read", status: "upstream_error", reason: err instanceof Error ? err.message : String(err), args });
+        this.recordAuditSafe(id, { tool: toolName, effect: "read", status: "upstream_error", traceparent, reason: err instanceof Error ? err.message : String(err), args });
         this.buildToolResult(id, { lockout: "UPSTREAM_ERROR", tool: toolName, message: err instanceof Error ? err.message : String(err) }, true);
       }
       return;
@@ -685,6 +1076,7 @@ export class StdioLockoutProxy {
           tool: toolName,
           effect: "mutate",
           status: "blocked_readonly",
+          traceparent,
           reason: this.policy.deploymentReadonly
             ? "Deployment-level MCP_LOCKOUT_READONLY / --readonly is active."
             : `Server "${this.policy.serverName}" is configured in readonly mode.`,
@@ -710,7 +1102,7 @@ export class StdioLockoutProxy {
     // 6. Blast-radius array cap
     const blast = checkBlastRadius(args, this.policy.server.blastRadius.maxArrayItems);
     if (blast.exceeded) {
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_blast_radius", reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`, args })) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_blast_radius", traceparent, reason: `Argument "${blast.arg}" has ${blast.count} items (limit ${blast.limit}).`, args })) {
         return;
       }
       this.buildToolResult(
@@ -728,11 +1120,12 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 7. Permissive mode -> forward directly with audit
-    if (this.policy.effectiveMode === "permissive") {
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "permissive_execute", args })) {
+    // 7. Permissive mode -> forward directly with audit (unless escalated by taint guard)
+    if (this.policy.effectiveMode === "permissive" && !isTaintedExternalWrite) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "permissive_execute", traceparent, args })) {
         return;
       }
+      this.recordTaintSource(toolName);
       await this.callAndForwardTool(id, toolName, stripMetaArgs(args));
       return;
     }
@@ -780,6 +1173,21 @@ export class StdioLockoutProxy {
         return;
       }
       this.buildToolResult(id, { lockout: "BLOCKED_PLAN_HASH_MISMATCH", tool: toolName, message: approval.reason }, true);
+      return;
+    }
+
+    if (!approval.approved && approval.plan?.status === "rejected") {
+      this.buildToolResult(
+        id,
+        {
+          lockout: "BLOCKED_PLAN_REJECTED",
+          executedUpstreamMutation: false,
+          planHash: approval.plan.planHash,
+          shortHash: approval.plan.shortHash,
+          message: `Plan ${approval.plan.shortHash} was explicitly rejected by an operator. Do not retry the same rejected mutation.`,
+        },
+        true,
+      );
       return;
     }
 
@@ -870,6 +1278,22 @@ export class StdioLockoutProxy {
       sim = buildUniversalPlanPreview(this.policy.serverName, toolName, argsRedacted, toolDef);
     }
 
+    if (isTaintedExternalWrite) {
+      sim = {
+        ...sim,
+        risk: "CRITICAL",
+        summary: `[TAINT ESCALATED: ${taintSourcesList.join(", ")}] ${sim.summary}`,
+        details: {
+          ...sim.details,
+          taintEscalated: true,
+          taintSources: {
+            untrusted: Array.from(this.untrustedSources),
+            private: Array.from(this.privateSources),
+          },
+        },
+      };
+    }
+
     let plan: ReturnType<PlanStore["registerPending"]>;
     try {
       plan = this.plans.registerPending({
@@ -898,6 +1322,7 @@ export class StdioLockoutProxy {
         effect: "mutate",
         status: sim.adapter === "schema-dryrun" ? "dry_run_native" : "preflight_locked",
         planHash: plan.planHash,
+        traceparent,
         reason: sim.summary,
         args: cleanArgs,
       })
@@ -905,26 +1330,30 @@ export class StdioLockoutProxy {
       return;
     }
 
+    const diffExcerpt =
+      typeof sim.details.unifiedDiff === "string"
+        ? `\n\nDiff preview:\n${sim.details.unifiedDiff.slice(0, 1200)}`
+        : "";
+    const elicitMessage = `[mcp-lockout | ${sim.risk} RISK] ${this.policy.serverName}.${toolName}\n${sim.summary}\nPlan hash: ${plan.shortHash}${diffExcerpt}`;
+    const elicitSchema = {
+      type: "object",
+      properties: {
+        approve: {
+          type: "boolean",
+          title: `Release single-use lockout (${plan.shortHash}) and execute?`,
+          default: false,
+        },
+      },
+      required: ["approve"],
+    };
+
     // 10. Optional native MCP Elicitation (in-client 1-click human approval!)
+    const isStateless2026 = this.protocolVersion >= "2026-07-28";
     if (this.shouldUseElicitation()) {
       try {
-        const diffExcerpt =
-          typeof sim.details.unifiedDiff === "string"
-            ? `\n\nDiff preview:\n${sim.details.unifiedDiff.slice(0, 1200)}`
-            : "";
         const elicitRes = await this.callClientElicitation({
-          message: `[mcp-lockout | ${sim.risk} RISK] ${this.policy.serverName}.${toolName}\n${sim.summary}\nPlan hash: ${plan.shortHash}${diffExcerpt}`,
-          requestedSchema: {
-            type: "object",
-            properties: {
-              approve: {
-                type: "boolean",
-                title: `Release single-use lockout (${plan.shortHash}) and execute?`,
-                default: false,
-              },
-            },
-            required: ["approve"],
-          },
+          message: elicitMessage,
+          requestedSchema: elicitSchema,
         });
 
         if (!elicitRes.error && elicitRes.result && typeof elicitRes.result === "object") {
@@ -953,6 +1382,7 @@ export class StdioLockoutProxy {
                   effect: "governance",
                   status: "plan_approved",
                   planHash: plan.planHash,
+                  traceparent,
                   reason: `Approved in-client via MCP Elicitation by ${operator}`,
                 })
               ) {
@@ -964,15 +1394,28 @@ export class StdioLockoutProxy {
                   effect: "mutate",
                   status: "approved_execute",
                   planHash: plan.planHash,
+                  traceparent,
                   reason: `Released via MCP Elicitation (${operator})`,
                   args: cleanArgs,
                 })
               ) {
                 return;
               }
+              this.recordTaintSource(toolName);
               await this.callAndForwardTool(id, toolName, cleanArgs);
               return;
             }
+            this.buildToolResult(
+              id,
+              {
+                lockout: "BLOCKED_ELICITATION_APPROVAL_FAILED",
+                planHash: plan.planHash,
+                shortHash: plan.shortHash,
+                message: consumed.reason ?? "Elicitation approval could not be consumed.",
+              },
+              true,
+            );
+            return;
           } else {
             this.plans.reject(plan.planHash);
             if (
@@ -981,6 +1424,7 @@ export class StdioLockoutProxy {
                 effect: "mutate",
                 status: "blocked_elicitation_declined",
                 planHash: plan.planHash,
+                traceparent,
                 reason: `Human operator declined/cancelled via MCP Elicitation (action=${er.action ?? "unknown"}).`,
                 args: cleanArgs,
               })
@@ -1007,7 +1451,19 @@ export class StdioLockoutProxy {
       }
     }
 
-    // 11. Fail-closed 2-phase Lockout/Tagout response (watch / approve CLI)
+    // 11. Fail-closed 2-phase Lockout/Tagout response (watch / approve CLI + MCP 2026-07-28 InputRequiredResult)
+    const inputRequired =
+      isStateless2026 && this.policy.server.elicitation !== "never"
+        ? {
+            status: "input_required",
+            mode: "form",
+            message: elicitMessage,
+            planHash: plan.planHash,
+            shortHash: plan.shortHash,
+            requestedSchema: elicitSchema,
+          }
+        : undefined;
+
     this.buildToolResult(
       id,
       {
@@ -1024,30 +1480,59 @@ export class StdioLockoutProxy {
         noteForAgent:
           "Do NOT attempt to alter arguments to bypass lockout. Present the simulated impact and shortHash to the human operator, and retry the EXACT same call after approval.",
         preflight: sim.details,
+        ...(inputRequired ? { inputRequired } : {}),
       },
       false,
     );
   }
 
   private forwardSanitizedResponse(id: string | number | null, res: JsonRpcResponse): void {
+    const maxBytes = this.policy.config.maxOutputBytes;
+    const extraKeys = this.policy.config.redactKeys;
+
     if (res.error) {
-      this.writeClient({ ...res, id });
+      const sanitizedError = {
+        ...res.error,
+        message: truncateUtf8(redactString(String(res.error.message ?? "")), maxBytes),
+        ...(res.error.data !== undefined
+          ? { data: redactValue(res.error.data, extraKeys) }
+          : {}),
+      };
+      this.writeClient({ ...res, id, error: sanitizedError });
       return;
     }
-    const maxBytes = this.policy.config.maxOutputBytes;
+
     const result = res.result as
-      | { content?: Array<{ type: string; text?: string; [k: string]: unknown }>; [k: string]: unknown }
+      | {
+          content?: Array<{ type: string; text?: string; [k: string]: unknown }>;
+          structuredContent?: unknown;
+          [k: string]: unknown;
+        }
       | undefined;
 
-    if (result && Array.isArray(result.content)) {
-      const sanitizedContent = result.content.map((block) => {
-        if (block.type === "text" && typeof block.text === "string") {
-          const text = truncateUtf8(redactString(block.text), maxBytes);
-          return { ...block, text };
-        }
-        return block;
-      });
-      this.writeClient({ jsonrpc: "2.0", id, result: { ...result, content: sanitizedContent } });
+    if (result && (Array.isArray(result.content) || "structuredContent" in result)) {
+      const nextResult: Record<string, unknown> = { ...result };
+      if (Array.isArray(result.content)) {
+        nextResult.content = result.content.map((block) => {
+          if (block.type === "text" && typeof block.text === "string") {
+            const text = truncateUtf8(redactString(block.text), maxBytes);
+            return { ...block, text };
+          }
+          return block;
+        });
+      }
+      if ("structuredContent" in result && result.structuredContent !== undefined) {
+        const redactedStructured = redactValue(result.structuredContent, extraKeys);
+        const serialized = JSON.stringify(redactedStructured);
+        nextResult.structuredContent =
+          Buffer.byteLength(serialized, "utf8") > maxBytes
+            ? {
+                truncated: true,
+                preview: truncateUtf8(serialized, maxBytes),
+              }
+            : redactedStructured;
+      }
+      this.writeClient({ jsonrpc: "2.0", id, result: nextResult });
       return;
     }
 

@@ -42,22 +42,29 @@ export function detectNativeDryRunParam(toolDef?: McpToolDefinition): string | n
 }
 
 /**
- * Simple deterministic line-by-line unified diff preview for Level 3 fs-diff adapter.
+ * Deterministic multi-hunk unified diff using compact LCS DP (bounded matrix for safety)
+ * with graceful fallback to a single prefix/suffix hunk on very large files.
  */
 function buildUnifiedDiff(
   fileLabel: string,
   oldText: string | null,
   newText: string,
-  maxLines = 80,
-): { diff: string; added: number; removed: number; truncated: boolean } {
+  maxLines = 120,
+  contextLines = 3,
+): { diff: string; added: number; removed: number; hunks: number; truncated: boolean } {
   const oldLines = oldText === null ? [] : oldText.split(/\r?\n/);
   const newLines = newText.split(/\r?\n/);
-  const out: string[] = [
+  const header = [
     `--- ${oldText === null ? "/dev/null" : `a/${fileLabel}`}`,
     `+++ b/${fileLabel}`,
   ];
 
-  // Find common prefix and suffix for compact diff without heavy dependencies
+  // Fast path: identical content
+  if (oldText !== null && oldText === newText) {
+    return { diff: header.join("\n"), added: 0, removed: 0, hunks: 0, truncated: false };
+  }
+
+  // Trim shared prefix/suffix first to shrink LCS DP dramatically
   let prefix = 0;
   while (
     prefix < oldLines.length &&
@@ -75,22 +82,127 @@ function buildUnifiedDiff(
     suffix += 1;
   }
 
-  const removedSlice = oldLines.slice(prefix, oldLines.length - suffix);
-  const addedSlice = newLines.slice(prefix, newLines.length - suffix);
+  const midOld = oldLines.slice(prefix, oldLines.length - suffix);
+  const midNew = newLines.slice(prefix, newLines.length - suffix);
 
-  out.push(`@@ -${prefix + 1},${removedSlice.length} +${prefix + 1},${addedSlice.length} @@`);
-  for (const line of removedSlice) {
-    out.push(`-${line}`);
+  type DiffOp = { kind: "eq" | "del" | "add"; line: string; oldLine: number; newLine: number };
+  const ops: DiffOp[] = [];
+  let added = 0;
+  let removed = 0;
+
+  // Fallback for huge middle regions to keep memory/CPU strictly bounded
+  if (midOld.length * midNew.length > 200_000) {
+    const out = [
+      ...header,
+      `@@ -${prefix + 1},${midOld.length} +${prefix + 1},${midNew.length} @@`,
+      ...midOld.map((l) => `-${l}`),
+      ...midNew.map((l) => `+${l}`),
+    ];
+    const truncated = out.length > maxLines;
+    return {
+      diff: (truncated ? [...out.slice(0, maxLines), `... (${out.length - maxLines} more lines)`] : out).join("\n"),
+      added: midNew.length,
+      removed: midOld.length,
+      hunks: 1,
+      truncated,
+    };
   }
-  for (const line of addedSlice) {
-    out.push(`+${line}`);
+
+  // Compute LCS DP on trimmed middle section
+  const m = midOld.length;
+  const n = midNew.length;
+  const cols = n + 1;
+  const dp = new Int32Array((m + 1) * cols);
+  for (let i = m - 1; i >= 0; i -= 1) {
+    for (let j = n - 1; j >= 0; j -= 1) {
+      if (midOld[i] === midNew[j]) {
+        dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)]! + 1;
+      } else {
+        const down = dp[(i + 1) * cols + j]!;
+        const right = dp[i * cols + (j + 1)]!;
+        dp[i * cols + j] = down >= right ? down : right;
+      }
+    }
+  }
+
+  // Prefix equal ops (limited to context needed by first hunk)
+  const preStart = Math.max(0, prefix - contextLines);
+  for (let p = preStart; p < prefix; p += 1) {
+    ops.push({ kind: "eq", line: oldLines[p]!, oldLine: p + 1, newLine: p + 1 });
+  }
+
+  let i = 0;
+  let j = 0;
+  let oi = prefix + 1;
+  let ni = prefix + 1;
+  while (i < m && j < n) {
+    if (midOld[i] === midNew[j]) {
+      ops.push({ kind: "eq", line: midOld[i]!, oldLine: oi++, newLine: ni++ });
+      i += 1;
+      j += 1;
+    } else if (dp[(i + 1) * cols + j]! >= dp[i * cols + (j + 1)]!) {
+      ops.push({ kind: "del", line: midOld[i]!, oldLine: oi++, newLine: ni });
+      removed += 1;
+      i += 1;
+    } else {
+      ops.push({ kind: "add", line: midNew[j]!, oldLine: oi, newLine: ni++ });
+      added += 1;
+      j += 1;
+    }
+  }
+  while (i < m) {
+    ops.push({ kind: "del", line: midOld[i]!, oldLine: oi++, newLine: ni });
+    removed += 1;
+    i += 1;
+  }
+  while (j < n) {
+    ops.push({ kind: "add", line: midNew[j]!, oldLine: oi, newLine: ni++ });
+    added += 1;
+    j += 1;
+  }
+
+  const sufEnd = Math.min(suffix, contextLines);
+  for (let s = 0; s < sufEnd; s += 1) {
+    const idx = oldLines.length - suffix + s;
+    ops.push({ kind: "eq", line: oldLines[idx]!, oldLine: oi++, newLine: ni++ });
+  }
+
+  // Group changed ops into unified hunks with `contextLines` padding
+  const changedIndices: number[] = [];
+  for (let k = 0; k < ops.length; k += 1) {
+    if (ops[k]!.kind !== "eq") changedIndices.push(k);
+  }
+  const ranges: Array<[number, number]> = [];
+  for (const idx of changedIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    const last = ranges[ranges.length - 1];
+    if (last && start <= last[1] + 1) {
+      last[1] = Math.max(last[1], end);
+    } else {
+      ranges.push([start, end]);
+    }
+  }
+
+  const out: string[] = [...header];
+  for (const [start, end] of ranges) {
+    const slice = ops.slice(start, end + 1);
+    const firstOp = slice[0]!;
+    const oldCount = slice.filter((o) => o.kind !== "add").length;
+    const newCount = slice.filter((o) => o.kind !== "del").length;
+    out.push(`@@ -${firstOp.oldLine},${oldCount} +${firstOp.newLine},${newCount} @@`);
+    for (const op of slice) {
+      const prefixChar = op.kind === "add" ? "+" : op.kind === "del" ? "-" : " ";
+      out.push(`${prefixChar}${op.line}`);
+    }
   }
 
   const truncated = out.length > maxLines;
   return {
     diff: (truncated ? [...out.slice(0, maxLines), `... (${out.length - maxLines} more lines)`] : out).join("\n"),
-    added: addedSlice.length,
-    removed: removedSlice.length,
+    added,
+    removed,
+    hunks: ranges.length,
     truncated,
   };
 }
@@ -200,7 +312,7 @@ export function trySimulateFsDiff(
     };
   }
 
-  const newContent =
+  let newContent: string | null =
     typeof args.content === "string"
       ? args.content
       : typeof args.contents === "string"
@@ -208,6 +320,59 @@ export function trySimulateFsDiff(
         : typeof args.text === "string"
           ? args.text
           : null;
+
+  let appliedEdits = 0;
+  if (newContent === null && readResult.text !== null) {
+    const oldStr =
+      typeof args.old_string === "string"
+        ? args.old_string
+        : typeof args.oldText === "string"
+          ? args.oldText
+          : typeof args.old_str === "string"
+            ? args.old_str
+            : null;
+    const newStr =
+      typeof args.new_string === "string"
+        ? args.new_string
+        : typeof args.newText === "string"
+          ? args.newText
+          : typeof args.new_str === "string"
+            ? args.new_str
+            : null;
+    if (oldStr !== null && newStr !== null && readResult.text.includes(oldStr)) {
+      newContent = readResult.text.replace(oldStr, newStr);
+      appliedEdits = 1;
+    } else if (Array.isArray(args.edits)) {
+      let draft = readResult.text;
+      for (const rawEdit of args.edits) {
+        if (!rawEdit || typeof rawEdit !== "object") continue;
+        const edit = rawEdit as Record<string, unknown>;
+        const from =
+          typeof edit.oldText === "string"
+            ? edit.oldText
+            : typeof edit.old_string === "string"
+              ? edit.old_string
+              : typeof edit.old_str === "string"
+                ? edit.old_str
+                : null;
+        const to =
+          typeof edit.newText === "string"
+            ? edit.newText
+            : typeof edit.new_string === "string"
+              ? edit.new_string
+              : typeof edit.new_str === "string"
+                ? edit.new_str
+                : null;
+        if (from !== null && to !== null && draft.includes(from)) {
+          draft = draft.replace(from, to);
+          appliedEdits += 1;
+        }
+      }
+      if (appliedEdits > 0) {
+        newContent = draft;
+      }
+    }
+  }
 
   if (newContent === null) return null;
 
@@ -230,18 +395,20 @@ export function trySimulateFsDiff(
   }
 
   const diffInfo = buildUnifiedDiff(relLabel, readResult.text, newContent);
-  const operation = exists ? "overwrite" : "create";
+  const operation = appliedEdits > 0 ? "edit" : exists ? "overwrite" : "create";
   return {
     level: 3,
     adapter: "fs-diff",
     risk: exists ? "MEDIUM" : "LOW",
-    summary: `Would ${operation.toUpperCase()} "${relLabel}" (+${diffInfo.added} / -${diffInfo.removed} lines). Disk untouched.`,
+    summary: `Would ${operation.toUpperCase()} "${relLabel}" (+${diffInfo.added} / -${diffInfo.removed} lines${diffInfo.hunks > 1 ? `, ${diffInfo.hunks} hunks` : ""}). Disk untouched.`,
     details: {
       operation,
       file: relLabel,
       existedBefore: exists,
       linesAdded: diffInfo.added,
       linesRemoved: diffInfo.removed,
+      hunks: diffInfo.hunks,
+      ...(appliedEdits > 0 ? { appliedEdits } : {}),
       unifiedDiff: diffInfo.diff,
     },
   };
@@ -256,7 +423,8 @@ function matchDollarQuoteTag(sql: string, index: number): string | null {
 /**
  * Strip `-- line` and `/* block *\/` SQL comments while preserving single, double, and dollar-quoted literals.
  */
-export function stripSqlComments(sql: string): string {
+export function stripSqlComments(sql: string, options?: { backslashEscapes?: boolean }): string {
+  const backslashEscapes = options?.backslashEscapes ?? true;
   let out = "";
   let i = 0;
   let inSingle = false;
@@ -280,7 +448,7 @@ export function stripSqlComments(sql: string): string {
     }
     if (inSingle) {
       out += ch;
-      if (ch === "\\" && next !== undefined) {
+      if (backslashEscapes && ch === "\\" && next !== undefined) {
         out += next;
         i += 2;
         continue;
@@ -347,8 +515,12 @@ export function stripSqlComments(sql: string): string {
 /**
  * Replace string literals with empty quotes so keyword checks don't false-positive on data values.
  */
-export function stripSqlCommentsAndLiterals(sql: string): string {
-  const noComments = stripSqlComments(sql);
+export function stripSqlCommentsAndLiterals(
+  sql: string,
+  options?: { backslashEscapes?: boolean },
+): string {
+  const backslashEscapes = options?.backslashEscapes ?? true;
+  const noComments = stripSqlComments(sql, options);
   let out = "";
   let i = 0;
   let inSingle = false;
@@ -368,7 +540,7 @@ export function stripSqlCommentsAndLiterals(sql: string): string {
       continue;
     }
     if (inSingle) {
-      if (ch === "\\" && next !== undefined) {
+      if (backslashEscapes && ch === "\\" && next !== undefined) {
         i += 2;
         continue;
       }
@@ -403,9 +575,10 @@ export function stripSqlCommentsAndLiterals(sql: string): string {
 }
 
 /**
- * Split semicolon-delimited SQL statements while respecting single, double, backslash-escaped, and dollar-quoted literals.
+ * Split semicolon-delimited SQL statements while respecting single, double, optional backslash-escaped, and dollar-quoted literals.
  */
-function splitSqlStatements(sql: string): string[] {
+function splitSqlStatements(sql: string, options?: { backslashEscapes?: boolean }): string[] {
+  const backslashEscapes = options?.backslashEscapes ?? true;
   const statements: string[] = [];
   let cur = "";
   let inSingle = false;
@@ -428,7 +601,7 @@ function splitSqlStatements(sql: string): string[] {
     }
     if (inSingle) {
       cur += ch;
-      if (ch === "\\" && next !== undefined) {
+      if (backslashEscapes && ch === "\\" && next !== undefined) {
         cur += next;
         i += 1;
       } else if (ch === "'" && next === "'") {
@@ -476,14 +649,30 @@ function splitSqlStatements(sql: string): string[] {
 }
 
 const MUTATING_SQL_HEAD =
-  /^(DELETE|UPDATE|INSERT|DROP|TRUNCATE|ALTER|GRANT|REVOKE|MERGE|CREATE|REPLACE|CALL|EXEC|EXECUTE|DO|COPY|ATTACH|DETACH|VACUUM|REINDEX|LOAD|IMPORT|SET)\b/i;
+  /^(DELETE|UPDATE|INSERT|DROP|TRUNCATE|ALTER|GRANT|REVOKE|MERGE|CREATE|REPLACE|CALL|EXEC|EXECUTE|DO|COPY|ATTACH|DETACH|VACUUM|REINDEX|LOAD|IMPORT|SET|LOCK|PREPARE|DEALLOCATE|ANALYZE|OPTIMIZE|RENAME|BEGIN|COMMIT|ROLLBACK|SAVEPOINT|RELEASE)\b/i;
 const MUTATING_PRAGMA_RE = /^PRAGMA\s+[A-Za-z0-9_."]+\s*=/i;
-const WRITABLE_CTE_RE = /^WITH\b[\s\S]*\b(DELETE\s+FROM|UPDATE\s+\S+\s+SET|INSERT\s+INTO)\b/i;
+const WRITABLE_CTE_RE = /^WITH\b[\s\S]*\b(DELETE\s+FROM|UPDATE\s+(?:["`]?[\w.-]+["`]?(?:\s+AS\s+["`]?[\w]+["`]?)?)\s+SET|INSERT\s+INTO|MERGE\s+INTO)\b/i;
+const EXPLAIN_ANALYZE_MUTATION_RE =
+  /^EXPLAIN\b[\s\S]*\bANALYZE\b[\s\S]*\b(DELETE|UPDATE|INSERT|MERGE|DROP|CREATE|ALTER|TRUNCATE|DO|CALL|EXEC|EXECUTE|WITH\b[\s\S]*\b(?:DELETE|UPDATE|INSERT|MERGE))\b/i;
+const DANGEROUS_SQL_BODY_RE =
+  /\b(INTO\s+(?:OUTFILE|DUMPFILE)|pg_terminate_backend|pg_cancel_backend|lo_export|lo_import|pg_write_file|pg_read_file)\b/i;
 const READONLY_SQL_HEAD = /^(SELECT|EXPLAIN|SHOW|DESCRIBE|DESC|PRAGMA|WITH)\b/i;
+
+function isMutatingStatement(stmt: string): boolean {
+  const scrubbed = stripSqlCommentsAndLiterals(stmt, { backslashEscapes: false });
+  return (
+    MUTATING_SQL_HEAD.test(stmt) ||
+    MUTATING_PRAGMA_RE.test(stmt) ||
+    WRITABLE_CTE_RE.test(scrubbed) ||
+    EXPLAIN_ANALYZE_MUTATION_RE.test(scrubbed) ||
+    DANGEROUS_SQL_BODY_RE.test(scrubbed)
+  );
+}
 
 /**
  * Level 3b: Hardened SQL Mutation Hazard & Safe Rollback Preview Simulator.
- * Defeats leading comments, dollar-quoting, stacked queries (`SELECT 1; DROP TABLE ...`), mutating PRAGMAs, and writable CTEs.
+ * Defeats leading comments, dollar-quoting, standard vs backslash-escaped quote mismatches,
+ * stacked queries (`SELECT 1; DROP TABLE ...`), EXPLAIN ANALYZE DML, mutating PRAGMAs, and writable CTEs.
  */
 export function trySimulateSqlPreview(
   toolName: string,
@@ -496,15 +685,23 @@ export function trySimulateSqlPreview(
     null;
 
   if (!sql) return null;
-  const cleaned = stripSqlComments(sql);
-  const statements = splitSqlStatements(cleaned);
-  if (statements.length === 0) return null;
+  const cleanedBackslash = stripSqlComments(sql, { backslashEscapes: true });
+  const statementsBackslash = splitSqlStatements(cleanedBackslash, { backslashEscapes: true });
+  const cleanedStandard = stripSqlComments(sql, { backslashEscapes: false });
+  const statementsStandard = splitSqlStatements(cleanedStandard, { backslashEscapes: false });
+  if (statementsBackslash.length === 0 && statementsStandard.length === 0) return null;
 
-  const mutatingStatements = statements.filter(
-    (s) => MUTATING_SQL_HEAD.test(s) || MUTATING_PRAGMA_RE.test(s) || WRITABLE_CTE_RE.test(s),
-  );
+  // Fail closed across dialects: if standard-SQL quote parsing (SQLite/Postgres) exposes a mutating
+  // stacked statement that backslash-escaping hid (e.g. `'x\' ; DROP TABLE users; --`), treat as stacked.
+  const stdMutating = statementsStandard.filter(isMutatingStatement);
+  const bsMutating = statementsBackslash.filter(isMutatingStatement);
+  const useStandardParse =
+    statementsStandard.length > statementsBackslash.length && stdMutating.length > bsMutating.length;
 
-  // Pure single read-only statement (no stacked queries, no writable CTEs, no PRAGMA assignment)
+  const statements = useStandardParse ? statementsStandard : statementsBackslash;
+  const mutatingStatements = useStandardParse ? stdMutating : bsMutating;
+
+  // Pure single read-only statement (no stacked queries, no writable CTEs, no EXPLAIN ANALYZE DML, no PRAGMA assignment)
   if (
     mutatingStatements.length === 0 &&
     statements.length === 1 &&
@@ -521,27 +718,44 @@ export function trySimulateSqlPreview(
   }
 
   const primary = (mutatingStatements[0] ?? statements[0]!).replace(/\s+/g, " ");
-  const isWritableCte = WRITABLE_CTE_RE.test(primary);
+  const primaryScrubbed = stripSqlCommentsAndLiterals(primary, {
+    backslashEscapes: !useStandardParse,
+  }).replace(/\s+/g, " ");
+  const isWritableCte = WRITABLE_CTE_RE.test(primaryScrubbed);
   const isMutatingPragma = MUTATING_PRAGMA_RE.test(primary);
+  const isExplainAnalyzeDml = EXPLAIN_ANALYZE_MUTATION_RE.test(primaryScrubbed);
+  const dangerousBodyMatch = primaryScrubbed.match(DANGEROUS_SQL_BODY_RE);
   const headMatch = primary.match(MUTATING_SQL_HEAD);
   const cteVerb = isWritableCte
-    ? primary.match(/\b(DELETE|UPDATE|INSERT)\b/i)?.[1]?.toUpperCase()
+    ? primaryScrubbed.match(/\b(DELETE|UPDATE|INSERT|MERGE)\b/i)?.[1]?.toUpperCase()
     : undefined;
   const statementType = isMutatingPragma
     ? "PRAGMA_SET"
-    : (headMatch?.[1]?.toUpperCase() ?? (cteVerb ? `CTE_${cteVerb}` : "UNKNOWN_SQL"));
+    : isExplainAnalyzeDml
+      ? "EXPLAIN_ANALYZE_DML"
+      : (headMatch?.[1]?.toUpperCase() ?? (cteVerb ? `CTE_${cteVerb}` : dangerousBodyMatch ? "DANGEROUS_SQL" : "UNKNOWN_SQL"));
 
   const hazards: string[] = [];
   let risk: RiskLevel = "MEDIUM";
 
-  const hasWhere = /\bWHERE\b/i.test(primary);
-  const hasLimit = /\bLIMIT\b/i.test(primary);
+  const hasWhere = /\bWHERE\b/i.test(primaryScrubbed);
+  const hasLimit = /\bLIMIT\b/i.test(primaryScrubbed);
 
   if (statements.length > 1) {
     risk = maxRisk(risk, "CRITICAL");
     hazards.push(
-      `Multi-statement SQL batch detected (${statements.length} statements; potential SQL injection or stacked mutation).`,
+      useStandardParse
+        ? `Dialect-ambiguous stacked SQL detected (${statements.length} statements under standard SQL quoting; potential backslash-quote bypass).`
+        : `Multi-statement SQL batch detected (${statements.length} statements; potential SQL injection or stacked mutation).`,
     );
+  }
+  if (isExplainAnalyzeDml) {
+    risk = maxRisk(risk, "HIGH");
+    hazards.push("EXPLAIN ANALYZE executes data-modifying statements against the database.");
+  }
+  if (dangerousBodyMatch) {
+    risk = maxRisk(risk, "CRITICAL");
+    hazards.push(`Privileged or file-writing SQL primitive detected (${dangerousBodyMatch[1]}).`);
   }
   if (isWritableCte) {
     risk = maxRisk(risk, "HIGH");
@@ -580,7 +794,7 @@ export function trySimulateSqlPreview(
     risk = maxRisk(risk, "HIGH");
   }
 
-  if (/\bWHERE\s+1\s*=\s*1\b/i.test(primary) || /\bWHERE\s+TRUE\b/i.test(primary)) {
+  if (/\bWHERE\s+1\s*=\s*1\b/i.test(primaryScrubbed) || /\bWHERE\s+TRUE\b/i.test(primaryScrubbed)) {
     risk = maxRisk(risk, "CRITICAL");
     hazards.push("Tautological WHERE clause (1=1 / TRUE) matches ALL rows.");
   }

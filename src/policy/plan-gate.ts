@@ -120,6 +120,15 @@ export class PlanStore {
       const data = this.load();
       const planHash = computePlanHash(input.server, input.tool, input.args);
       const now = Date.now();
+      const existing = data.plans[planHash];
+      if (existing) {
+        if (existing.status === "rejected") {
+          return existing;
+        }
+        if (existing.status === "approved" && !this.isExpired(existing, now)) {
+          return existing;
+        }
+      }
       const plan: LockoutPlan = {
         planHash,
         shortHash: planHash.slice(0, 12),
@@ -197,6 +206,9 @@ export class PlanStore {
         return { ok: false, reason: `Expected 1 plan for "${prefix}", found ${matches.length}.` };
       }
       const plan = matches[0]!;
+      if (plan.status === "consumed") {
+        return { ok: false, reason: `Plan ${plan.shortHash} was already consumed and cannot be rejected.` };
+      }
       plan.status = "rejected";
       plan.rejectedAt = new Date().toISOString();
       data.plans[plan.planHash] = plan;

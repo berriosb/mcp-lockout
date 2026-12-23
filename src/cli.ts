@@ -11,7 +11,9 @@ import {
   HmacAuditLog,
   resolveActor,
   tailAuditLog,
+  verifyAuditCheckpoint,
   verifyAuditLog,
+  writeAuditCheckpoint,
 } from "./audit/hmac-log.js";
 import { writeAuditReport } from "./audit/html-report.js";
 import { SchemaPinStore } from "./security/pinning.js";
@@ -41,7 +43,7 @@ Usage:
   mcp-lockout approve <plan-hash-prefix> [--config <file>]
   mcp-lockout reject <plan-hash-prefix> [--config <file>]
   mcp-lockout pin <list|reset> [server] [--config <file>]
-  mcp-lockout audit <verify|tail|report> [--limit 20] [--out <file.html>] [--config <file>]
+  mcp-lockout audit <verify|tail|report|checkpoint> [--limit 20] [--out <file>] [--verify <file>] [--config <file>]
   mcp-lockout status [--config <file>]
 
 Global Options:
@@ -60,13 +62,65 @@ interface DoctorCheck {
 }
 
 function parseFlagValue(args: string[], flag: string): string | undefined {
-  const idx = args.indexOf(flag);
-  if (idx === -1 || idx + 1 >= args.length) return undefined;
-  return args[idx + 1];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (token === flag) {
+      return i + 1 < args.length ? args[i + 1] : undefined;
+    }
+    if (token.startsWith(`${flag}=`)) {
+      return token.slice(flag.length + 1);
+    }
+  }
+  return undefined;
 }
 
 function hasFlag(args: string[], flag: string): boolean {
   return args.includes(flag);
+}
+
+function assertKnownFlags(
+  args: string[],
+  valueFlags: readonly string[],
+  booleanFlags: readonly string[],
+): void {
+  const valueSet = new Set(valueFlags);
+  const boolSet = new Set(booleanFlags);
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i]!;
+    if (!token.startsWith("-")) continue;
+    const eqIdx = token.indexOf("=");
+    if (eqIdx !== -1) {
+      const name = token.slice(0, eqIdx);
+      if (!valueSet.has(name)) {
+        throw new Error(`Unknown flag "${name}". Run \`mcp-lockout --help\` for valid options.`);
+      }
+      continue;
+    }
+    if (valueSet.has(token)) {
+      if (i + 1 >= args.length) {
+        throw new Error(`Flag "${token}" requires a value.`);
+      }
+      i += 1;
+      continue;
+    }
+    if (boolSet.has(token)) {
+      continue;
+    }
+    throw new Error(`Unknown flag "${token}". Run \`mcp-lockout --help\` for valid options.`);
+  }
+}
+
+function readExistingHmacKeyInfo(
+  stateDir: string,
+  envVarName: string,
+): { key: string | null; source: "env" | "local-file" | "missing" } {
+  const fromEnv = process.env[envVarName]?.trim();
+  if (fromEnv) return { key: fromEnv, source: "env" };
+  const keyFile = path.join(stateDir, "audit.key");
+  if (fs.existsSync(keyFile)) {
+    return { key: fs.readFileSync(keyFile, "utf8").trim(), source: "local-file" };
+  }
+  return { key: null, source: "missing" };
 }
 
 function extractGlobalConfig(rawArgv: string[]): { argv: string[]; globalConfig?: string } {
@@ -74,11 +128,17 @@ function extractGlobalConfig(rawArgv: string[]): { argv: string[]; globalConfig?
   const head = sep === -1 ? rawArgv : rawArgv.slice(0, sep);
   const tail = sep === -1 ? [] : rawArgv.slice(sep);
 
-  // Check for `--config <file>` placed before the subcommand
+  // Check for `--config <file>` or `--config=<file>` placed before the subcommand
   if (head[0] === "--config" && head.length >= 2) {
     return {
       globalConfig: head[1],
       argv: [...head.slice(2), ...tail],
+    };
+  }
+  if (head[0]?.startsWith("--config=")) {
+    return {
+      globalConfig: head[0].slice("--config=".length),
+      argv: [...head.slice(1), ...tail],
     };
   }
   return { argv: rawArgv };
@@ -134,17 +194,17 @@ async function runDoctor(configPath?: string, asJson = false): Promise<number> {
   let effectiveMode = "lockout";
   let auditEntries = 0;
   let auditValid = true;
-  let keySource: "env" | "local-file" | "unknown" = "unknown";
+  let keySource: "env" | "local-file" | "missing" | "unknown" = "unknown";
   let pinnedCount = 0;
   let pendingCount = 0;
   let unprotectedCount = 0;
 
   if (config) {
-    const policy = resolveRuntimePolicy(config, "doctor");
+    const policy = resolveRuntimePolicy(config, "doctor", { configPath });
     effectiveMode = policy.effectiveMode;
 
     try {
-      const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+      const keyInfo = readExistingHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
       keySource = keyInfo.source;
       checks.push({
         id: "audit.hmac-key",
@@ -152,19 +212,33 @@ async function runDoctor(configPath?: string, asJson = false): Promise<number> {
         message:
           keyInfo.source === "env"
             ? `HMAC key loaded from environment variable ${config.audit.hmacKeyEnv}`
-            : `HMAC key stored in local file (${path.join(policy.stateDir, "audit.key")}); set ${config.audit.hmacKeyEnv} for stronger tamper-evidence`,
+            : keyInfo.source === "local-file"
+              ? `HMAC key stored in local file (${path.join(policy.stateDir, "audit.key")}); set ${config.audit.hmacKeyEnv} for stronger tamper-evidence`
+              : `No HMAC key initialized yet (will be created on first proxy run, or set ${config.audit.hmacKeyEnv})`,
       });
 
-      const verifyRes = verifyAuditLog(policy.auditPath, keyInfo.key);
-      auditEntries = verifyRes.entries;
-      auditValid = verifyRes.valid;
-      checks.push({
-        id: "audit.chain",
-        status: verifyRes.valid ? "pass" : "fail",
-        message: verifyRes.valid
-          ? `HMAC audit chain OK (${verifyRes.entries} entries in ${policy.auditPath})`
-          : `HMAC audit chain TAMPERED at seq #${verifyRes.brokenAtSeq ?? "?"}: ${verifyRes.reason}`,
-      });
+      if (keyInfo.key !== null) {
+        const verifyRes = verifyAuditLog(policy.auditPath, keyInfo.key);
+        auditEntries = verifyRes.entries;
+        auditValid = verifyRes.valid;
+        checks.push({
+          id: "audit.chain",
+          status: verifyRes.valid ? "pass" : "fail",
+          message: verifyRes.valid
+            ? `HMAC audit chain OK (${verifyRes.entries} entries in ${policy.auditPath})`
+            : `HMAC audit chain TAMPERED at seq #${verifyRes.brokenAtSeq ?? "?"}: ${verifyRes.reason}`,
+        });
+      } else {
+        const hasLog = fs.existsSync(policy.auditPath) && fs.statSync(policy.auditPath).size > 0;
+        auditValid = !hasLog;
+        checks.push({
+          id: "audit.chain",
+          status: hasLog ? "fail" : "pass",
+          message: hasLog
+            ? `Audit log exists at ${policy.auditPath} but no HMAC key is available to verify it`
+            : `No audit entries recorded yet (${policy.auditPath})`,
+        });
+      }
     } catch (err) {
       checks.push({
         id: "audit.chain",
@@ -271,6 +345,7 @@ async function main(): Promise<void> {
 
   if (cmd === "doctor") {
     const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--config"], ["--json"]);
     const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const asJson = hasFlag(subArgs, "--json");
     const code = await runDoctor(configPath, asJson);
@@ -279,15 +354,19 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "demo") {
-    const reportOut = parseFlagValue(argv.slice(1), "--report");
+    const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--report"], []);
+    const reportOut = parseFlagValue(subArgs, "--report");
     await runInteractiveDemo({ reportOut });
     return;
   }
 
   if (cmd === "watch") {
-    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
+    const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--config"], []);
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "watch");
+    const policy = resolveRuntimePolicy(config, "watch", { configPath });
     await runWatchConsole(policy);
     return;
   }
@@ -295,6 +374,10 @@ async function main(): Promise<void> {
   if (cmd === "wrap") {
     const sep = argv.indexOf("--");
     const ownArgs = sep === -1 ? argv.slice(1) : argv.slice(1, sep);
+    assertKnownFlags(ownArgs, ["--url", "--auth-env", "--config", "--server"], [
+      "--allow-insecure-http",
+      "--readonly",
+    ]);
     const upstreamUrl = parseFlagValue(ownArgs, "--url");
     const authEnv = parseFlagValue(ownArgs, "--auth-env");
     const allowInsecureHttp = hasFlag(ownArgs, "--allow-insecure-http");
@@ -310,7 +393,7 @@ async function main(): Promise<void> {
       }
       const serverName = parseFlagValue(ownArgs, "--server") ?? defaultName;
       const config = loadConfigFile(configPath);
-      const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag });
+      const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag, configPath });
       const proxy = new StdioLockoutProxy({
         policy,
         upstreamUrl,
@@ -332,7 +415,7 @@ async function main(): Promise<void> {
     const serverName = parseFlagValue(ownArgs, "--server") ?? path.basename(upstreamCmd);
 
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag });
+    const policy = resolveRuntimePolicy(config, serverName, { readonlyFlag, configPath });
 
     const proxy = new StdioLockoutProxy({
       policy,
@@ -345,6 +428,7 @@ async function main(): Promise<void> {
 
   if (cmd === "init") {
     const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--out"], ["--apply"]);
     const outPath = path.resolve(parseFlagValue(subArgs, "--out") ?? "mcp-lockout.yaml");
     const apply = hasFlag(subArgs, "--apply");
     const targets = getDefaultAgentTargets();
@@ -372,6 +456,7 @@ async function main(): Promise<void> {
 
   if (cmd === "sync") {
     const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--config", "--bin"], ["--include-remote", "--apply"]);
     const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig ?? "mcp-lockout.yaml";
     const bin = parseFlagValue(subArgs, "--bin") ?? "npx";
     const includeRemote = hasFlag(subArgs, "--include-remote");
@@ -412,6 +497,7 @@ async function main(): Promise<void> {
 
   if (cmd === "unwrap") {
     const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, [], ["--apply"]);
     const apply = hasFlag(subArgs, "--apply");
     const targets = getDefaultAgentTargets();
     const changes = unwrapAgentConfigs({ targets, apply });
@@ -434,9 +520,10 @@ async function main(): Promise<void> {
   if (cmd === "pin") {
     const sub = argv[1];
     const subArgs = argv.slice(2);
+    assertKnownFlags(subArgs, ["--config"], []);
     const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "cli");
+    const policy = resolveRuntimePolicy(config, "cli", { configPath });
     const pinStore = new SchemaPinStore(policy.stateDir);
 
     if (sub === "list") {
@@ -472,9 +559,11 @@ async function main(): Promise<void> {
   }
 
   if (cmd === "pending") {
-    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
+    const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--config"], []);
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "cli");
+    const policy = resolveRuntimePolicy(config, "cli", { configPath });
     const store = new PlanStore({
       stateDir: policy.stateDir,
       ttlSeconds: config.planTtlSeconds,
@@ -499,9 +588,11 @@ async function main(): Promise<void> {
       process.stderr.write(`Usage: mcp-lockout ${cmd} <plan-hash-prefix>\n`);
       process.exit(2);
     }
-    const configPath = parseFlagValue(argv.slice(2), "--config") ?? globalConfig;
+    const subArgs = argv.slice(2);
+    assertKnownFlags(subArgs, ["--config"], []);
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "cli");
+    const policy = resolveRuntimePolicy(config, "cli", { configPath });
     const store = new PlanStore({
       stateDir: policy.stateDir,
       ttlSeconds: config.planTtlSeconds,
@@ -544,9 +635,10 @@ async function main(): Promise<void> {
   if (cmd === "audit") {
     const sub = argv[1];
     const subArgs = argv.slice(2);
+    assertKnownFlags(subArgs, ["--config", "--limit", "--out", "--verify"], []);
     const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "cli");
+    const policy = resolveRuntimePolicy(config, "cli", { configPath });
 
     if (sub === "verify") {
       const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
@@ -559,6 +651,30 @@ async function main(): Promise<void> {
       }
       process.stderr.write(`AUDIT CHAIN TAMPERED: ${res.reason}\n`);
       process.exit(1);
+    }
+
+    if (sub === "checkpoint") {
+      const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+      const verifyPath = parseFlagValue(subArgs, "--verify");
+      if (verifyPath) {
+        const res = verifyAuditCheckpoint(policy.auditPath, verifyPath, keyInfo.key);
+        if (res.valid) {
+          process.stdout.write(
+            `CHECKPOINT OK (anchor seq #${res.expectedSeq} intact, current entries=${res.actualSeq})\n`,
+          );
+          return;
+        }
+        process.stderr.write(`CHECKPOINT FAILED: ${res.reason}\n`);
+        process.exit(1);
+      }
+      const outPath =
+        parseFlagValue(subArgs, "--out") ??
+        path.join(policy.stateDir, "audit.checkpoint.json");
+      const cp = writeAuditCheckpoint(policy.auditPath, outPath, keyInfo.key);
+      process.stdout.write(
+        `CHECKPOINT WRITTEN: ${path.resolve(outPath)} (seq=${cp.seq}, hmac=${cp.hmac.slice(0, 12)}…)\n`,
+      );
+      return;
     }
 
     if (sub === "tail") {
@@ -608,16 +724,22 @@ async function main(): Promise<void> {
       return;
     }
 
-    process.stderr.write("Usage: mcp-lockout audit <verify|tail|report>\n");
+    process.stderr.write("Usage: mcp-lockout audit <verify|tail|report|checkpoint>\n");
     process.exit(2);
   }
 
   if (cmd === "status") {
-    const configPath = parseFlagValue(argv.slice(1), "--config") ?? globalConfig;
+    const subArgs = argv.slice(1);
+    assertKnownFlags(subArgs, ["--config"], []);
+    const configPath = parseFlagValue(subArgs, "--config") ?? globalConfig;
     const config = loadConfigFile(configPath);
-    const policy = resolveRuntimePolicy(config, "default");
-    const keyInfo = getHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
-    const auditRes = verifyAuditLog(policy.auditPath, keyInfo.key);
+    const policy = resolveRuntimePolicy(config, "default", { configPath });
+    const keyInfo = readExistingHmacKeyInfo(policy.stateDir, config.audit.hmacKeyEnv);
+    const hasLog = fs.existsSync(policy.auditPath) && fs.statSync(policy.auditPath).size > 0;
+    const auditRes =
+      keyInfo.key !== null
+        ? verifyAuditLog(policy.auditPath, keyInfo.key)
+        : { valid: !hasLog, entries: 0 };
     const store = new PlanStore({ stateDir: policy.stateDir, ttlSeconds: config.planTtlSeconds });
     const pins = new SchemaPinStore(policy.stateDir).listPins();
     const totalPins = Object.values(pins).reduce((acc, s) => acc + Object.keys(s).length, 0);

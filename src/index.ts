@@ -1,6 +1,7 @@
 export {
   LockoutConfigSchema,
   ServerPolicySchema,
+  TaintPolicySchema,
   defaultConfig,
   loadConfigFile,
   resolveRuntimePolicy,
@@ -8,6 +9,7 @@ export {
   type LockoutMode,
   type ResolvedRuntimePolicy,
   type ServerPolicy,
+  type TaintPolicy,
 } from "./policy/schema.js";
 export {
   classifyTool,
@@ -30,9 +32,14 @@ export {
   resolveActor,
   resolveOrCreateHmacKey,
   tailAuditLog,
+  verifyAuditCheckpoint,
   verifyAuditLog,
+  writeAuditCheckpoint,
+  type AuditCheckpoint,
+  type AuditCheckpointVerifyResult,
   type AuditEntry,
   type AuditStatus,
+  type AuditStatusCounts,
   type AuditVerifyResult,
   type HmacKeySource,
 } from "./audit/hmac-log.js";
@@ -70,6 +77,7 @@ export {
   SchemaPinStore,
   computeToolFingerprint,
   detectPoisonedDescription,
+  detectPoisonedTool,
   type PinCheckOutcome,
   type ToolPinRecord,
 } from "./security/pinning.js";

@@ -578,7 +578,8 @@ describe("v0.4.0 Streamable HTTP, proxy, sync, doctor & HTML report", () => {
         checks: Array<{ id: string; status: string }>;
       };
       expect(report.effectiveMode).toBe("lockout");
-      expect(report.hmacKeySource).toBe("local-file");
+      expect(report.hmacKeySource).toBe("missing");
+      expect(fs.existsSync(path.join(dir, ".state", "audit.key"))).toBe(false);
       expect(report.checks.some((c) => c.id === "runtime.node" && c.status === "pass")).toBe(true);
 
       const html = renderAuditReportHtml({

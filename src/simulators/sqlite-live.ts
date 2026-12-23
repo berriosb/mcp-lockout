@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { checkSafePath } from "../security/paths.js";
 import { stripSqlCommentsAndLiterals, type PreflightSimulation, type RiskLevel } from "./preflight.js";
@@ -27,9 +28,11 @@ const SAFE_LIVE_DML = new Set([
   "CTE_INSERT",
 ]);
 
-const FORBIDDEN_LIVE_SQL_RE = /\b(load_extension|ATTACH|DETACH|PRAGMA|VACUUM)\b/i;
+const FORBIDDEN_LIVE_SQL_RE =
+  /\b(load_extension|ATTACH|DETACH|PRAGMA|VACUUM|ZEROBLOB|RANDOMBLOB|sqlite_master|sqlite_schema|WITH\s+RECURSIVE)\b/i;
 const ALLOWED_SQLITE_EXT_RE = /\.(db|sqlite|sqlite3)$/i;
 const SAFE_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_TEMP_COPY_BYTES = 64 * 1024 * 1024;
 
 async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
   try {
@@ -47,9 +50,8 @@ async function loadNodeSqlite(): Promise<NodeSqliteModule | null> {
 
 /**
  * Level 3c: Live transactional SQLite `BEGIN ... ROLLBACK` simulator (Node >= 22 built-in `node:sqlite`).
- * Executes single DML statements inside an immediately rolled-back transaction to measure exact
- * affected row counts with ZERO committed changes. Gracefully returns null on Node 20 or DDL/stacked SQL.
- * Rejects dangerous SQLite primitives (`load_extension`, `ATTACH`, `DETACH`, `PRAGMA`, `VACUUM`).
+ * Copies the target SQLite file (+ WAL/SHM sidecars if present) to an isolated temp directory before
+ * executing single DML inside a rolled-back transaction so the real DB file is never opened read/write.
  */
 export async function tryEnrichSqlWithLiveSqlite(
   args: Record<string, unknown>,
@@ -71,8 +73,8 @@ export async function tryEnrichSqlWithLiveSqlite(
     null;
   if (!sql) return null;
 
-  // Reject dangerous SQLite extensions/commands before opening the database
-  const scrubbedSql = stripSqlCommentsAndLiterals(sql);
+  // Reject dangerous SQLite extensions/commands/blob bombs before opening the database
+  const scrubbedSql = stripSqlCommentsAndLiterals(sql, { backslashEscapes: false });
   const forbiddenMatch = scrubbedSql.match(FORBIDDEN_LIVE_SQL_RE);
   if (forbiddenMatch) {
     return {
@@ -104,6 +106,18 @@ export async function tryEnrichSqlWithLiveSqlite(
     return null;
   }
 
+  const dbStat = fs.statSync(safeDb.resolvedPath);
+  if (dbStat.size > MAX_TEMP_COPY_BYTES) {
+    return {
+      ...staticSim,
+      details: {
+        ...details,
+        liveRollbackAttempted: false,
+        liveRollbackError: `Skipped isolated SQLite copy simulation because DB exceeds ${MAX_TEMP_COPY_BYTES} bytes.`,
+      },
+    };
+  }
+
   const sqlite = await loadNodeSqlite();
   if (!sqlite) return null;
 
@@ -111,10 +125,20 @@ export async function tryEnrichSqlWithLiveSqlite(
   const cleanTable = targetTable.includes(".") ? targetTable.split(".").pop() ?? "" : targetTable;
   const canCountTable = SAFE_IDENT.test(cleanTable);
 
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-lockout-sqlite-"));
+  const tempDbPath = path.join(tempDir, path.basename(safeDb.resolvedPath));
   let db: SqliteDatabase | null = null;
   let inTx = false;
   try {
-    db = new sqlite.DatabaseSync(safeDb.resolvedPath);
+    fs.copyFileSync(safeDb.resolvedPath, tempDbPath);
+    for (const suffix of ["-wal", "-shm"]) {
+      const sidecar = `${safeDb.resolvedPath}${suffix}`;
+      if (fs.existsSync(sidecar) && fs.statSync(sidecar).isFile()) {
+        fs.copyFileSync(sidecar, `${tempDbPath}${suffix}`);
+      }
+    }
+
+    db = new sqlite.DatabaseSync(tempDbPath);
     db.exec("BEGIN IMMEDIATE;");
     inTx = true;
 
@@ -174,10 +198,11 @@ export async function tryEnrichSqlWithLiveSqlite(
       level: 3,
       adapter: "sql-live-rollback",
       risk,
-      summary: `Live SQLite ROLLBACK simulation on "${relDb}" (0 committed): ${statementType} would affect ${scopeTxt} in "${targetTable}".`,
+      summary: `Live SQLite ROLLBACK simulation on "${relDb}" (isolated copy, 0 committed): ${statementType} would affect ${scopeTxt} in "${targetTable}".`,
       details: {
         ...details,
         liveRollback: true,
+        isolatedCopy: true,
         database: relDb,
         affectedRows,
         totalRowsBefore,
@@ -216,6 +241,11 @@ export async function tryEnrichSqlWithLiveSqlite(
       } catch {
         // ignore
       }
+    }
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      // ignore temp cleanup errors
     }
   }
 }

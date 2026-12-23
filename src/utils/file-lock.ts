@@ -40,11 +40,50 @@ export function withFileLock<T>(targetPath: string, fn: () => T, options?: LockO
       if (code !== "EEXIST") {
         throw err;
       }
-      // Recover stale lock left behind by a hard-killed process
+      // Recover stale lock left behind by a hard-killed process using a short-lived reaper lock
+      // so two contenders cannot both detect staleness and unlink a newly acquired lock.
       try {
         const stat = fs.statSync(lockPath);
         if (Date.now() - stat.mtimeMs > staleMs) {
-          fs.unlinkSync(lockPath);
+          const reapPath = `${lockPath}.reap`;
+          let reapFd: number | null = null;
+          try {
+            try {
+              reapFd = fs.openSync(reapPath, "wx", 0o600);
+            } catch (reapErr) {
+              const reapCode = (reapErr as NodeJS.ErrnoException)?.code;
+              if (reapCode === "EEXIST") {
+                try {
+                  const reapStat = fs.statSync(reapPath);
+                  if (Date.now() - reapStat.mtimeMs > staleMs) {
+                    fs.unlinkSync(reapPath);
+                  }
+                } catch {
+                  // ignore concurrent cleanup
+                }
+              }
+              throw reapErr;
+            }
+            const recheck = fs.statSync(lockPath);
+            if (Date.now() - recheck.mtimeMs > staleMs) {
+              fs.unlinkSync(lockPath);
+            }
+          } catch {
+            // Another contender is reaping or the lock was just released
+          } finally {
+            if (reapFd !== null) {
+              try {
+                fs.closeSync(reapFd);
+              } catch {
+                // ignore
+              }
+              try {
+                fs.unlinkSync(reapPath);
+              } catch {
+                // ignore
+              }
+            }
+          }
           continue;
         }
       } catch {
