@@ -4,7 +4,7 @@ import path from "node:path";
 import YAML from "yaml";
 import { writeFileAtomic } from "../utils/file-lock.js";
 
-export type AgentFormat = "mcpServers-json" | "opencode-json" | "codex-toml";
+export type AgentFormat = "mcpServers-json" | "vscode-json" | "opencode-json" | "codex-toml";
 
 export interface AgentTarget {
   id: string;
@@ -36,6 +36,26 @@ export interface SyncChange {
   note?: string;
 }
 
+function getClaudeDesktopConfigPath(home: string): string {
+  if (process.platform === "darwin") {
+    return path.join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json");
+  }
+  if (process.platform === "win32") {
+    const appData = process.env.APPDATA ?? path.join(home, "AppData", "Roaming");
+    return path.join(appData, "Claude", "claude_desktop_config.json");
+  }
+  return path.join(home, ".config", "Claude", "claude_desktop_config.json");
+}
+
+function getStandardServerMap(
+  parsed: Record<string, unknown>,
+  format: AgentFormat,
+): Record<string, Record<string, unknown>> | undefined {
+  const key = format === "vscode-json" ? "servers" : "mcpServers";
+  const servers = parsed[key] as Record<string, Record<string, unknown>> | undefined;
+  return servers && typeof servers === "object" && !Array.isArray(servers) ? servers : undefined;
+}
+
 export function getDefaultAgentTargets(options?: { homeDir?: string; cwd?: string }): AgentTarget[] {
   const home = options?.homeDir ?? os.homedir();
   const cwd = options?.cwd ?? process.cwd();
@@ -51,6 +71,24 @@ export function getDefaultAgentTargets(options?: { homeDir?: string; cwd?: strin
       id: "claude-code-user",
       label: "Claude Code (~/.claude.json)",
       configPath: path.join(home, ".claude.json"),
+      format: "mcpServers-json",
+    },
+    {
+      id: "claude-desktop",
+      label: "Claude Desktop (claude_desktop_config.json)",
+      configPath: getClaudeDesktopConfigPath(home),
+      format: "mcpServers-json",
+    },
+    {
+      id: "vscode-project",
+      label: "VS Code (project .vscode/mcp.json)",
+      configPath: path.join(cwd, ".vscode", "mcp.json"),
+      format: "vscode-json",
+    },
+    {
+      id: "gemini-cli",
+      label: "Gemini CLI (~/.gemini/settings.json)",
+      configPath: path.join(home, ".gemini", "settings.json"),
       format: "mcpServers-json",
     },
     {
@@ -145,9 +183,9 @@ export function discoverServers(targets: readonly AgentTarget[], warnings?: stri
       continue;
     }
 
-    if (target.format === "mcpServers-json") {
-      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
-      if (!servers || typeof servers !== "object") continue;
+    if (target.format === "mcpServers-json" || target.format === "vscode-json") {
+      const servers = getStandardServerMap(parsed, target.format);
+      if (!servers) continue;
       for (const [name, cfg] of Object.entries(servers)) {
         if (typeof cfg?.command === "string") {
           const args = Array.isArray(cfg.args) ? cfg.args.map(String) : [];
@@ -330,9 +368,9 @@ export function syncAgentConfigs(options: {
 
     let modified = false;
 
-    if (target.format === "mcpServers-json") {
-      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
-      if (!servers || typeof servers !== "object") continue;
+    if (target.format === "mcpServers-json" || target.format === "vscode-json") {
+      const servers = getStandardServerMap(parsed, target.format);
+      if (!servers) continue;
 
       for (const [name, cfg] of Object.entries(servers)) {
         if (typeof cfg?.command !== "string") {
@@ -534,9 +572,9 @@ export function unwrapAgentConfigs(options: {
 
     let modified = false;
 
-    if (target.format === "mcpServers-json") {
-      const servers = parsed.mcpServers as Record<string, Record<string, unknown>> | undefined;
-      if (!servers || typeof servers !== "object") continue;
+    if (target.format === "mcpServers-json" || target.format === "vscode-json") {
+      const servers = getStandardServerMap(parsed, target.format);
+      if (!servers) continue;
 
       for (const [name, cfg] of Object.entries(servers)) {
         if (typeof cfg?.command !== "string") continue;

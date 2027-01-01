@@ -2,6 +2,20 @@
 
 All notable changes to `mcp-lockout` are documented in this file.
 
+## [0.5.1] - 2027-01-01
+
+### Security & Reliability Fixes
+- **Closed `dry_run: true` taint bypass (`src/proxy/stdio-proxy.ts`):** When a session is tainted (`isTaintedExternalWrite`), explicit `dry_run: true` calls no longer pass straight through to the upstream server without approval.
+- **Always-valid governance JSON (`src/proxy/stdio-proxy.ts`):** `buildToolResult` now compacts `preflight`, `summary`, and `noteForAgent` instead of slicing JSON mid-string when exceeding `maxOutputBytes`, keeping `planHash`, `shortHash`, and `howToRelease` parseable.
+- **Complete audit attribution & RPC caps (`src/proxy/stdio-proxy.ts`):** Propagated `traceparent` on steps 7b/8 (`dry_run_native`, `blocked_tamper`, `blocked_policy`, `approved_execute`, `upstream_error`), audited retries of rejected plans (`BLOCKED_PLAN_REJECTED` -> `blocked_policy`), called `recordTaintSource` after `approved_execute`, and truncated oversized serialized `res.error.data` payloads.
+- **Atomic single-pass checkpoints (`src/audit/hmac-log.ts`):** Extracted `streamAuditLog` so `writeAuditCheckpoint` runs atomically under `withFileLock(absLog)` and `verifyAuditCheckpoint` validates the chain, anchor HMAC, and checkpoint schema (`version === 1`, integer `seq >= 0`) in a single streaming pass.
+- **Literal `edit_file` diff preview (`src/simulators/preflight.ts`):** Switched `replace(from, to)` to `replace(from, () => to)` so `$&`, `$'`, and `$1` sequences render literally, and added `skippedEdits` reporting for unmatched entries in `edits[]`.
+
+### Agent Coverage, CI & Tests
+- **Expanded multi-agent discovery/sync (`src/agents/sync.ts`):** Added **VS Code** (`.vscode/mcp.json`, `vscode-json` `"servers"` key), **Gemini CLI** (`~/.gemini/settings.json`), and **Claude Desktop** (`claude_desktop_config.json` per OS), sharing `getStandardServerMap()`.
+- **CI & Release hygiene (`.github/workflows/`):** Added `permissions: contents: read` to `ci.yml`, avoided double TypeScript compilation (`pnpm exec vitest run` after `pnpm run build`), and added actionable auth setup guidance on npm publish failure in `release.yml`.
+- **Tests (`tests/v05.test.ts`):** Expanded test suite to **87 automated tests across 9 suites**.
+
 ## [0.5.0] - 2026-12-23
 
 ### Security Audit Fixes & Hardening

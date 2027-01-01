@@ -1,6 +1,6 @@
 {
   "name": "mcp-lockout",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Universal Lockout/Tagout (LOTO) proxy & multi-agent MCP router (stdio + Streamable HTTP): live SQLite ROLLBACK & diff dry-runs, MCP Elicitation, rug-pull pinning, doctor checks, and HMAC audit dossiers.",
   "author": "Bastián Berríos",
   "license": "MIT",

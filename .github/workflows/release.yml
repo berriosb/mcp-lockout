@@ -30,7 +30,7 @@ jobs:
         run: |
           pnpm run typecheck
           pnpm run build
-          pnpm test
+          pnpm exec vitest run
       - name: Publish to npm with provenance
         env:
           NPM_SECRET_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -45,5 +45,8 @@ jobs:
             NODE_AUTH_TOKEN="${NPM_SECRET_TOKEN}" npm publish --provenance --access public
           else
             echo "NPM_TOKEN secret is not set; attempting npm OIDC Trusted Publishing..."
-            npm publish --provenance --access public
+            if ! npm publish --provenance --access public; then
+              echo "::error::npm publish failed without NPM_TOKEN. Configure Trusted Publishing on npmjs.com (berriosb/mcp-lockout -> release.yml) OR add the NPM_TOKEN repository secret in GitHub Actions."
+              exit 1
+            fi
           fi

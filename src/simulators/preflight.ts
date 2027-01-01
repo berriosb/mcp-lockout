@@ -322,6 +322,7 @@ export function trySimulateFsDiff(
           : null;
 
   let appliedEdits = 0;
+  let skippedEdits = 0;
   if (newContent === null && readResult.text !== null) {
     const oldStr =
       typeof args.old_string === "string"
@@ -340,12 +341,15 @@ export function trySimulateFsDiff(
             ? args.new_str
             : null;
     if (oldStr !== null && newStr !== null && readResult.text.includes(oldStr)) {
-      newContent = readResult.text.replace(oldStr, newStr);
+      newContent = readResult.text.replace(oldStr, () => newStr);
       appliedEdits = 1;
     } else if (Array.isArray(args.edits)) {
       let draft = readResult.text;
       for (const rawEdit of args.edits) {
-        if (!rawEdit || typeof rawEdit !== "object") continue;
+        if (!rawEdit || typeof rawEdit !== "object") {
+          skippedEdits += 1;
+          continue;
+        }
         const edit = rawEdit as Record<string, unknown>;
         const from =
           typeof edit.oldText === "string"
@@ -364,8 +368,10 @@ export function trySimulateFsDiff(
                 ? edit.new_str
                 : null;
         if (from !== null && to !== null && draft.includes(from)) {
-          draft = draft.replace(from, to);
+          draft = draft.replace(from, () => to);
           appliedEdits += 1;
+        } else {
+          skippedEdits += 1;
         }
       }
       if (appliedEdits > 0) {
@@ -400,7 +406,7 @@ export function trySimulateFsDiff(
     level: 3,
     adapter: "fs-diff",
     risk: exists ? "MEDIUM" : "LOW",
-    summary: `Would ${operation.toUpperCase()} "${relLabel}" (+${diffInfo.added} / -${diffInfo.removed} lines${diffInfo.hunks > 1 ? `, ${diffInfo.hunks} hunks` : ""}). Disk untouched.`,
+    summary: `Would ${operation.toUpperCase()} "${relLabel}" (+${diffInfo.added} / -${diffInfo.removed} lines${diffInfo.hunks > 1 ? `, ${diffInfo.hunks} hunks` : ""}${skippedEdits > 0 ? `, ${skippedEdits} edit(s) unmatched` : ""}). Disk untouched.`,
     details: {
       operation,
       file: relLabel,
@@ -409,6 +415,7 @@ export function trySimulateFsDiff(
       linesRemoved: diffInfo.removed,
       hunks: diffInfo.hunks,
       ...(appliedEdits > 0 ? { appliedEdits } : {}),
+      ...(skippedEdits > 0 ? { skippedEdits } : {}),
       unifiedDiff: diffInfo.diff,
     },
   };

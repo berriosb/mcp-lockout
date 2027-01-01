@@ -282,11 +282,14 @@ export class HmacAuditLog {
   }
 }
 
-/**
- * Verifies the entire HMAC-SHA256 audit chain in bounded memory using chunked reads,
- * and returns aggregate status counts for accurate dossier KPIs even when displayed rows are truncated.
- */
-export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult {
+interface StreamAuditOutcome {
+  result: AuditVerifyResult;
+  lastSeq: number;
+  lastHmac: string;
+  anchorHmac: string | null;
+}
+
+function streamAuditLog(logPath: string, key: string, anchorSeq?: number): StreamAuditOutcome {
   const emptyTotals: AuditStatusCounts = {
     total: 0,
     blocked: 0,
@@ -295,12 +298,22 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
     read: 0,
   };
   if (!fs.existsSync(logPath)) {
-    return { valid: true, entries: 0, totals: emptyTotals };
+    return {
+      result: { valid: true, entries: 0, totals: emptyTotals },
+      lastSeq: 0,
+      lastHmac: GENESIS_HMAC,
+      anchorHmac: null,
+    };
   }
 
   const stat = fs.statSync(logPath);
   if (stat.size === 0) {
-    return { valid: true, entries: 0, totals: emptyTotals };
+    return {
+      result: { valid: true, entries: 0, totals: emptyTotals },
+      lastSeq: 0,
+      lastHmac: GENESIS_HMAC,
+      anchorHmac: null,
+    };
   }
 
   const chunkSize = 64 * 1024;
@@ -311,6 +324,7 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
   let entriesCount = 0;
   let offset = 0;
   let leftover = "";
+  let anchorHmac: string | null = null;
   const totals: AuditStatusCounts = { ...emptyTotals };
 
   const verifyLine = (rawLine: string): AuditVerifyResult | null => {
@@ -359,6 +373,10 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
       };
     }
 
+    if (anchorSeq !== undefined && parsed.seq === anchorSeq) {
+      anchorHmac = hmac;
+    }
+
     expectedPrev = hmac;
     expectedSeq += 1;
     entriesCount += 1;
@@ -381,20 +399,47 @@ export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult 
 
       for (const line of lines) {
         const failure = verifyLine(line);
-        if (failure) return failure;
+        if (failure) {
+          return {
+            result: failure,
+            lastSeq: entriesCount,
+            lastHmac: expectedPrev,
+            anchorHmac,
+          };
+        }
       }
     }
 
     const tail = leftover + decoder.end();
     if (tail.trim()) {
       const failure = verifyLine(tail);
-      if (failure) return failure;
+      if (failure) {
+        return {
+          result: failure,
+          lastSeq: entriesCount,
+          lastHmac: expectedPrev,
+          anchorHmac,
+        };
+      }
     }
   } finally {
     fs.closeSync(fd);
   }
 
-  return { valid: true, entries: entriesCount, totals };
+  return {
+    result: { valid: true, entries: entriesCount, totals },
+    lastSeq: entriesCount,
+    lastHmac: expectedPrev,
+    anchorHmac,
+  };
+}
+
+/**
+ * Verifies the entire HMAC-SHA256 audit chain in bounded memory using chunked reads,
+ * and returns aggregate status counts for accurate dossier KPIs even when displayed rows are truncated.
+ */
+export function verifyAuditLog(logPath: string, key: string): AuditVerifyResult {
+  return streamAuditLog(logPath, key).result;
 }
 
 export function tailAuditLog(logPath: string, limit = 20): AuditEntry[] {
@@ -408,48 +453,41 @@ function signCheckpointBody(key: string, body: Omit<AuditCheckpoint, "signature"
 }
 
 /**
- * Writes an HMAC-signed checkpoint of the audit log head (`seq` + `hmac`) to protect
- * against whole-file truncation, deletion, or rewrite-from-GENESIS attacks.
+ * Writes an HMAC-signed checkpoint of the audit log head (`seq` + `hmac`) atomically under
+ * the audit log advisory lock to protect against races, truncation, deletion, or rewrite-from-GENESIS.
  */
 export function writeAuditCheckpoint(
   logPath: string,
   checkpointPath: string,
   key: string,
 ): AuditCheckpoint {
-  const verify = verifyAuditLog(logPath, key);
-  if (!verify.valid) {
-    throw new Error(`Refusing to checkpoint tampered audit log: ${verify.reason}`);
-  }
   const absLog = path.resolve(logPath);
-  let seq = 0;
-  let hmac = GENESIS_HMAC;
-  if (fs.existsSync(absLog)) {
-    const lastLines = readLastJsonLines(absLog, 1);
-    if (lastLines[0]) {
-      const last = JSON.parse(lastLines[0]) as AuditEntry;
-      seq = last.seq;
-      hmac = last.hmac;
+  const absCp = path.resolve(checkpointPath);
+  return withFileLock(absLog, () => {
+    const streamed = streamAuditLog(absLog, key);
+    if (!streamed.result.valid) {
+      throw new Error(`Refusing to checkpoint tampered audit log: ${streamed.result.reason}`);
     }
-  }
-  const body: Omit<AuditCheckpoint, "signature"> = {
-    version: 1,
-    logPath: absLog,
-    seq,
-    hmac,
-    entries: verify.entries,
-    updatedAt: new Date().toISOString(),
-  };
-  const checkpoint: AuditCheckpoint = {
-    ...body,
-    signature: signCheckpointBody(key, body),
-  };
-  writeFileAtomic(path.resolve(checkpointPath), `${JSON.stringify(checkpoint, null, 2)}\n`, 0o600);
-  return checkpoint;
+    const body: Omit<AuditCheckpoint, "signature"> = {
+      version: 1,
+      logPath: absLog,
+      seq: streamed.lastSeq,
+      hmac: streamed.lastHmac,
+      entries: streamed.result.entries,
+      updatedAt: new Date().toISOString(),
+    };
+    const checkpoint: AuditCheckpoint = {
+      ...body,
+      signature: signCheckpointBody(key, body),
+    };
+    writeFileAtomic(absCp, `${JSON.stringify(checkpoint, null, 2)}\n`, 0o600);
+    return checkpoint;
+  });
 }
 
 /**
- * Verifies an audit log against a previously saved HMAC-signed checkpoint.
- * Fails if the checkpoint signature is invalid, the log was truncated below checkpoint seq,
+ * Verifies an audit log against a previously saved HMAC-signed checkpoint in a single streaming pass.
+ * Fails if the checkpoint structure/signature is invalid, the log was truncated below checkpoint seq,
  * or the entry at checkpoint seq has a different HMAC (rewrite-from-GENESIS).
  */
 export function verifyAuditCheckpoint(
@@ -461,95 +499,74 @@ export function verifyAuditCheckpoint(
   if (!fs.existsSync(absCp)) {
     return { valid: false, reason: `Checkpoint file not found: ${absCp}` };
   }
-  let cp: AuditCheckpoint;
+  let rawCp: unknown;
   try {
-    cp = JSON.parse(fs.readFileSync(absCp, "utf8")) as AuditCheckpoint;
+    rawCp = JSON.parse(fs.readFileSync(absCp, "utf8"));
   } catch (err) {
     return {
       valid: false,
       reason: `Malformed checkpoint file: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
-  const { signature, ...body } = cp;
+  if (!rawCp || typeof rawCp !== "object" || Array.isArray(rawCp)) {
+    return { valid: false, reason: "Invalid checkpoint format: expected JSON object." };
+  }
+  const cp = rawCp as Partial<AuditCheckpoint>;
+  if (
+    cp.version !== 1 ||
+    typeof cp.logPath !== "string" ||
+    typeof cp.seq !== "number" ||
+    !Number.isInteger(cp.seq) ||
+    cp.seq < 0 ||
+    typeof cp.hmac !== "string" ||
+    typeof cp.entries !== "number" ||
+    typeof cp.updatedAt !== "string" ||
+    typeof cp.signature !== "string"
+  ) {
+    return { valid: false, reason: "Invalid checkpoint schema or missing required fields." };
+  }
+
+  const { signature, ...body } = cp as AuditCheckpoint;
   const expectedSig = signCheckpointBody(key, body);
   if (!safeHexEqual(signature, expectedSig)) {
     return { valid: false, reason: "Checkpoint signature mismatch (checkpoint was tampered)." };
   }
 
-  const verify = verifyAuditLog(logPath, key);
-  if (!verify.valid) {
+  const streamed = streamAuditLog(logPath, key, cp.seq > 0 ? cp.seq : undefined);
+  if (!streamed.result.valid) {
     return {
       valid: false,
       expectedSeq: cp.seq,
-      actualSeq: verify.entries,
-      reason: `Audit chain invalid: ${verify.reason}`,
+      actualSeq: streamed.result.entries,
+      reason: `Audit chain invalid: ${streamed.result.reason}`,
     };
   }
-  if (verify.entries < cp.seq) {
+  if (streamed.result.entries < cp.seq) {
     return {
       valid: false,
       expectedSeq: cp.seq,
-      actualSeq: verify.entries,
-      reason: `Audit log truncated or reset: checkpoint expects >= ${cp.seq} entries, found ${verify.entries}.`,
+      actualSeq: streamed.result.entries,
+      reason: `Audit log truncated or reset: checkpoint expects >= ${cp.seq} entries, found ${streamed.result.entries}.`,
     };
   }
   if (cp.seq === 0) {
-    return { valid: true, expectedSeq: 0, actualSeq: verify.entries };
+    return { valid: true, expectedSeq: 0, actualSeq: streamed.result.entries };
   }
-
-  // Stream forward to confirm entry #cp.seq still matches cp.hmac exactly
-  const absLog = path.resolve(logPath);
-  const chunkSize = 64 * 1024;
-  const buf = Buffer.alloc(chunkSize);
-  const fd = fs.openSync(absLog, "r");
-  const stat = fs.statSync(absLog);
-  const decoder = new StringDecoder("utf8");
-  let offset = 0;
-  let leftover = "";
-  const matchLine = (raw: string): AuditCheckpointVerifyResult | null => {
-    const line = raw.trim();
-    if (!line) return null;
-    const entry = JSON.parse(line) as AuditEntry;
-    if (entry.seq === cp.seq) {
-      if (!safeHexEqual(entry.hmac, cp.hmac)) {
-        return {
-          valid: false,
-          expectedSeq: cp.seq,
-          actualSeq: verify.entries,
-          reason: `Checkpoint anchor mismatch at seq #${cp.seq}: audit log was rewritten from an earlier point or GENESIS.`,
-        };
-      }
-      return { valid: true, expectedSeq: cp.seq, actualSeq: verify.entries };
-    }
-    return null;
-  };
-
-  try {
-    while (offset < stat.size) {
-      const bytesRead = fs.readSync(fd, buf, 0, Math.min(chunkSize, stat.size - offset), offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-      const chunk = leftover + decoder.write(buf.subarray(0, bytesRead));
-      const lines = chunk.split(/\r?\n/);
-      leftover = lines.pop() ?? "";
-      for (const l of lines) {
-        const res = matchLine(l);
-        if (res) return res;
-      }
-    }
-    const tail = leftover + decoder.end();
-    if (tail.trim()) {
-      const res = matchLine(tail);
-      if (res) return res;
-    }
-  } finally {
-    fs.closeSync(fd);
+  if (!streamed.anchorHmac) {
+    return {
+      valid: false,
+      expectedSeq: cp.seq,
+      actualSeq: streamed.result.entries,
+      reason: `Checkpoint anchor seq #${cp.seq} not found in audit log.`,
+    };
   }
-
-  return {
-    valid: false,
-    expectedSeq: cp.seq,
-    actualSeq: verify.entries,
-    reason: `Checkpoint anchor seq #${cp.seq} not found in audit log.`,
-  };
+  if (!safeHexEqual(streamed.anchorHmac, cp.hmac)) {
+    return {
+      valid: false,
+      expectedSeq: cp.seq,
+      actualSeq: streamed.result.entries,
+      reason: `Checkpoint anchor mismatch at seq #${cp.seq}: audit log was rewritten from an earlier point or GENESIS.`,
+    };
+  }
+  return { valid: true, expectedSeq: cp.seq, actualSeq: streamed.result.entries };
 }

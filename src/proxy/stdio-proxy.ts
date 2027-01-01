@@ -840,7 +840,31 @@ export class StdioLockoutProxy {
   ): void {
     const rawText = JSON.stringify(payload, null, 2);
     const maxBytes = this.policy.config.maxOutputBytes;
-    const text = truncateUtf8(rawText, maxBytes);
+    let text = rawText;
+    if (Buffer.byteLength(rawText, "utf8") > maxBytes) {
+      const compactPayload: Record<string, unknown> = { ...payload, truncated: true };
+      if ("preflight" in compactPayload) {
+        compactPayload.preflight = { truncated: true };
+      }
+      if (typeof compactPayload.summary === "string") {
+        compactPayload.summary = compactPayload.summary.slice(0, 180);
+      }
+      if (typeof compactPayload.noteForAgent === "string") {
+        compactPayload.noteForAgent = compactPayload.noteForAgent.slice(0, 120);
+      }
+      const compactJson = JSON.stringify(compactPayload);
+      text =
+        Buffer.byteLength(compactJson, "utf8") <= maxBytes
+          ? compactJson
+          : JSON.stringify({
+              lockout: payload.lockout,
+              ...(payload.risk !== undefined ? { risk: payload.risk } : {}),
+              ...(payload.planHash !== undefined ? { planHash: payload.planHash } : {}),
+              ...(payload.shortHash !== undefined ? { shortHash: payload.shortHash } : {}),
+              ...(payload.howToRelease !== undefined ? { howToRelease: payload.howToRelease } : {}),
+              truncated: true,
+            });
+    }
     this.writeClient({
       jsonrpc: "2.0",
       id,
@@ -1130,17 +1154,18 @@ export class StdioLockoutProxy {
       return;
     }
 
-    // 7b. Explicit native dry-run call (`dry_run: true`) passes straight through
+    // 7b. Explicit native dry-run call (`dry_run: true`) passes straight through (unless escalated by taint guard)
     const cleanArgs = stripMetaArgs(args);
     const nativeDryRunParam = this.policy.server.simulators.schemaDryRun
       ? detectNativeDryRunParam(toolDef)
       : null;
-    if (nativeDryRunParam && cleanArgs[nativeDryRunParam] === true) {
+    if (nativeDryRunParam && cleanArgs[nativeDryRunParam] === true && !isTaintedExternalWrite) {
       if (
         !this.recordAuditSafe(id, {
           tool: toolName,
           effect: "read",
           status: "dry_run_native",
+          traceparent,
           reason: `Caller requested explicit native ${nativeDryRunParam}=true dry-run.`,
           args: cleanArgs,
         })
@@ -1169,7 +1194,7 @@ export class StdioLockoutProxy {
     }
 
     if (approval.tampered) {
-      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_tamper", reason: approval.reason, args })) {
+      if (!this.recordAuditSafe(id, { tool: toolName, effect: "mutate", status: "blocked_tamper", traceparent, reason: approval.reason, args })) {
         return;
       }
       this.buildToolResult(id, { lockout: "BLOCKED_PLAN_HASH_MISMATCH", tool: toolName, message: approval.reason }, true);
@@ -1177,6 +1202,19 @@ export class StdioLockoutProxy {
     }
 
     if (!approval.approved && approval.plan?.status === "rejected") {
+      if (
+        !this.recordAuditSafe(id, {
+          tool: toolName,
+          effect: "mutate",
+          status: "blocked_policy",
+          planHash: approval.plan.planHash,
+          traceparent,
+          reason: `Blocked retry of explicitly rejected plan ${approval.plan.shortHash}.`,
+          args: cleanArgs,
+        })
+      ) {
+        return;
+      }
       this.buildToolResult(
         id,
         {
@@ -1198,12 +1236,14 @@ export class StdioLockoutProxy {
           effect: "mutate",
           status: "approved_execute",
           planHash: approval.plan.planHash,
+          traceparent,
           reason: `Released by ${approval.plan.approvedBy ?? "operator"}`,
           args,
         })
       ) {
         return;
       }
+      this.recordTaintSource(toolName);
       await this.callAndForwardTool(id, toolName, cleanArgs, () => {
         try {
           this.audit.record({
@@ -1213,6 +1253,7 @@ export class StdioLockoutProxy {
             effect: "mutate",
             status: "upstream_error",
             planHash: approval.plan?.planHash,
+            ...(traceparent ? { traceparent } : {}),
             reason: "Upstream call failed after approval release.",
           });
         } catch {
@@ -1491,12 +1532,19 @@ export class StdioLockoutProxy {
     const extraKeys = this.policy.config.redactKeys;
 
     if (res.error) {
+      let sanitizedData: unknown = undefined;
+      if (res.error.data !== undefined) {
+        const redactedData = redactValue(res.error.data, extraKeys);
+        const serializedData = JSON.stringify(redactedData);
+        sanitizedData =
+          Buffer.byteLength(serializedData, "utf8") > maxBytes
+            ? { truncated: true, preview: truncateUtf8(serializedData, maxBytes) }
+            : redactedData;
+      }
       const sanitizedError = {
         ...res.error,
         message: truncateUtf8(redactString(String(res.error.message ?? "")), maxBytes),
-        ...(res.error.data !== undefined
-          ? { data: redactValue(res.error.data, extraKeys) }
-          : {}),
+        ...(res.error.data !== undefined ? { data: sanitizedData } : {}),
       };
       this.writeClient({ ...res, id, error: sanitizedError });
       return;

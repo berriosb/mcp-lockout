@@ -382,8 +382,160 @@ rl.on("line", (line) => {
       const rewritten = verifyAuditCheckpoint(logPath, cpPath, key);
       expect(rewritten.valid).toBe(false);
       expect(rewritten.reason).toMatch(/mismatch|rewritten/i);
+
+      // Invalid checkpoint schema rejected cleanly
+      const badCpPath = path.join(ws, "bad.checkpoint.json");
+      fs.writeFileSync(badCpPath, JSON.stringify({ version: 1, seq: -1 }), "utf8");
+      const badRes = verifyAuditCheckpoint(logPath, badCpPath, key);
+      expect(badRes.valid).toBe(false);
+      expect(badRes.reason).toMatch(/schema/i);
     } finally {
       fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks dry_run=true taint bypass, audits rejected retries, and truncates oversized error.data", async () => {
+    const mockScript = `
+const rl = require("node:readline").createInterface({ input: process.stdin });
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === "initialize") return send({ jsonrpc: "2.0", id: req.id, result: { protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "audit-pass", version: "1" } } });
+  if (req.method === "tools/list") return send({ jsonrpc: "2.0", id: req.id, result: { tools: [
+    { name: "read_untrusted", description: "Read", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+    { name: "post_external", description: "Post", inputSchema: { type: "object", properties: { body: { type: "string" }, dry_run: { type: "boolean" } } }, annotations: { destructiveHint: true } },
+    { name: "get_big_err", description: "Error", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } }
+  ] } });
+  if (req.method === "tools/call") {
+    if (req.params.name === "get_big_err") {
+      return send({ jsonrpc: "2.0", id: req.id, error: { code: -32000, message: "boom", data: { blob: "x".repeat(4000) } } });
+    }
+    return send({ jsonrpc: "2.0", id: req.id, result: { content: [{ type: "text", text: "SENT:" + req.params.name }] } });
+  }
+});
+`;
+    const h = createProxyHarness(mockScript, (ws) => {
+      const cfg = defaultConfig();
+      cfg.maxOutputBytes = 1024;
+      cfg.workspaceRoot = ws;
+      cfg.stateDir = path.join(ws, ".mcp-lockout");
+      cfg.audit.path = path.join(ws, ".mcp-lockout", "audit.jsonl");
+      cfg.servers["audit-pass"] = ServerPolicySchema.parse({
+        taint: {
+          untrustedTools: ["read_untrusted"],
+          externalWriteTools: ["post_external"],
+          action: "lockout",
+        },
+      });
+      return resolveRuntimePolicy(cfg, "audit-pass", { cwd: ws });
+    });
+
+    try {
+      await h.call("initialize", { clientInfo: { name: "test", version: "1" } });
+      await h.call("tools/call", { name: "read_untrusted", arguments: {} });
+
+      // Passing dry_run=true on a tainted external write must NOT bypass taint lockout!
+      const dryAttempt = await h.call("tools/call", {
+        name: "post_external",
+        arguments: { body: "secret", dry_run: true },
+      });
+      const dryBody = JSON.parse(((dryAttempt.result as { content: Array<{ text: string }> }).content[0]!).text) as {
+        lockout: string;
+        risk: string;
+        shortHash: string;
+      };
+      expect(dryBody.lockout).toBe("PREFLIGHT_LOCKED");
+      expect(dryBody.risk).toBe("CRITICAL");
+
+      // Reject plan and retry -> must emit audit entry with blocked_policy
+      const { PlanStore } = await import("../src/policy/plan-gate.js");
+      new PlanStore({ stateDir: h.policy.stateDir, ttlSeconds: 600 }).reject(dryBody.shortHash);
+      const retry = await h.call("tools/call", {
+        name: "post_external",
+        arguments: { body: "secret", dry_run: true },
+      });
+      expect(JSON.parse(((retry.result as { content: Array<{ text: string }> }).content[0]!).text).lockout).toBe(
+        "BLOCKED_PLAN_REJECTED",
+      );
+      expect(
+        tailAuditLog(h.policy.auditPath, 10).some(
+          (e) => e.status === "blocked_policy" && e.reason?.includes("rejected plan"),
+        ),
+      ).toBe(true);
+
+      // Oversized RPC error.data truncated
+      const bigErr = await h.call("tools/call", { name: "get_big_err", arguments: {} });
+      const errData = (bigErr.error as { data: { truncated?: boolean; preview?: string } }).data;
+      expect(errData.truncated).toBe(true);
+      expect(typeof errData.preview).toBe("string");
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it("keeps literal $& patterns in edit_file fs-diff, reports skippedEdits, and syncs VS Code/Gemini/Claude Desktop", async () => {
+    const { discoverServers, getDefaultAgentTargets, syncAgentConfigs, unwrapAgentConfigs } =
+      await import("../src/agents/sync.js");
+    const ws = tmpDir("mcp-lockout-audit-pass-");
+    const home = tmpDir("mcp-lockout-home-pass-");
+    try {
+      const target = path.join(ws, "tpl.ts");
+      fs.writeFileSync(target, "const x = TOKEN;\nconst y = 2;\n", "utf8");
+      const diff = trySimulateFsDiff(
+        "edit_file",
+        {
+          path: "tpl.ts",
+          edits: [
+            { old_string: "TOKEN", new_string: '"$&-$1"' },
+            { old_string: "DOES_NOT_EXIST", new_string: "nope" },
+          ],
+        },
+        ws,
+      );
+      expect(String(diff?.details.unifiedDiff)).toContain('+const x = "$&-$1";');
+      expect(diff?.details.appliedEdits).toBe(1);
+      expect(diff?.details.skippedEdits).toBe(1);
+
+      // VS Code .vscode/mcp.json + Gemini CLI ~/.gemini/settings.json
+      const vscodeDir = path.join(ws, ".vscode");
+      const geminiDir = path.join(home, ".gemini");
+      fs.mkdirSync(vscodeDir, { recursive: true });
+      fs.mkdirSync(geminiDir, { recursive: true });
+      const vscodeCfg = path.join(vscodeDir, "mcp.json");
+      const geminiCfg = path.join(geminiDir, "settings.json");
+      fs.writeFileSync(
+        vscodeCfg,
+        JSON.stringify({ servers: { fs: { command: "npx", args: ["-y", "fs-mcp"] } } }, null, 2),
+      );
+      fs.writeFileSync(
+        geminiCfg,
+        JSON.stringify({ mcpServers: { db: { command: "npx", args: ["-y", "db-mcp"] } } }, null, 2),
+      );
+
+      const targets = getDefaultAgentTargets({ homeDir: home, cwd: ws });
+      expect(targets.some((t) => t.id === "claude-desktop")).toBe(true);
+      expect(targets.some((t) => t.id === "vscode-project" && t.exists)).toBe(true);
+      expect(targets.some((t) => t.id === "gemini-cli" && t.exists)).toBe(true);
+
+      const found = discoverServers(targets);
+      expect(found.some((s) => s.agentId === "vscode-project" && s.serverName === "fs")).toBe(true);
+      expect(found.some((s) => s.agentId === "gemini-cli" && s.serverName === "db")).toBe(true);
+
+      syncAgentConfigs({ targets, lockoutConfigPath: path.join(ws, "mcp-lockout.yaml"), apply: true });
+      const wrappedVscode = JSON.parse(fs.readFileSync(vscodeCfg, "utf8")) as {
+        servers: { fs: { command: string; args: string[] } };
+      };
+      expect(wrappedVscode.servers.fs.args).toContain("wrap");
+
+      unwrapAgentConfigs({ targets, apply: true });
+      const restoredVscode = JSON.parse(fs.readFileSync(vscodeCfg, "utf8")) as {
+        servers: { fs: { command: string; args: string[] } };
+      };
+      expect(restoredVscode.servers.fs.args).toEqual(["-y", "fs-mcp"]);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 });

@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     name: Typecheck, Build & Test (Node ${{ matrix.node-version }})
@@ -29,6 +32,6 @@ jobs:
       - name: Build
         run: pnpm run build
       - name: Test
-        run: pnpm test
+        run: pnpm exec vitest run
       - name: Dependency audit (prod)
         run: pnpm audit --prod --audit-level=high

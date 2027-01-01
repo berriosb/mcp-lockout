@@ -65,7 +65,7 @@ When an agent calls a mutating tool under `mode: lockout`, **`mcp-lockout` does 
 ### 1. Route ALL your MCPs across ALL your agents at once
 
 ```bash
-# Discover MCP servers in Claude Code, Cursor, OpenCode, Windsurf, Antigravity & Codex
+# Discover MCP servers in Claude Code, Claude Desktop, VS Code, Gemini CLI, Cursor, OpenCode, Windsurf, Antigravity & Codex
 npx -y mcp-lockout init --apply
 
 # Preview how mcp-lockout will wrap every agent config (dry-run by default!)
@@ -144,5 +144,5 @@ mcp-lockout status                         # Read-only posture & detected agents
 pnpm install
 pnpm run typecheck
 pnpm run build
-pnpm test   # 85 tests across 9 suites (pretest builds dist/)
+pnpm test   # 87 tests across 9 suites (pretest builds dist/)
 ```
